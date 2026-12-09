@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bowlful Database — Staff Dashboard</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- Sign-in / first-run owner setup (shown until staff signs in) -->
+<div id="authScreen" class="auth-wrap hidden">
+  <div class="auth-card">
+    <div class="logo">Bowlful</div>
+    <div class="tag">EAT WELL. LIVE MORE.</div>
+
+    <div id="ownerSetup" class="hidden">
+      <h2>Set up the Database</h2>
+      <p class="sub">No staff account exists yet. Create the owner account to get started.</p>
+      <form id="ownerForm">
+        <div class="field"><label for="ownerName">Name <span class="req">*</span></label><input id="ownerName" required autocomplete="name"></div>
+        <div class="field"><label for="ownerEmail">Email <span class="req">*</span></label><input id="ownerEmail" type="email" required autocomplete="email"></div>
+        <div class="field"><label for="ownerPass">Password <span class="req">*</span></label><input id="ownerPass" type="password" required autocomplete="new-password" minlength="6"></div>
+        <div class="btnrow"><button class="btn" type="submit">Create owner account</button></div>
+      </form>
+    </div>
+
+    <div id="signinBox" class="hidden">
+      <h2>Staff sign-in</h2>
+      <p class="sub">Sign in with your Bowlful staff account.</p>
+      <form id="signinForm">
+        <div class="field"><label for="signEmail">Email <span class="req">*</span></label><input id="signEmail" type="email" required autocomplete="email"></div>
+        <div class="field"><label for="signPass">Password <span class="req">*</span></label><input id="signPass" type="password" required autocomplete="current-password"></div>
+        <div class="btnrow"><button class="btn" type="submit">Sign in</button></div>
+      </form>
+      <p class="muted" style="margin-top:14px">Staff only. Customers use the public website to sign in.</p>
+    </div>
+
+    <div id="authError" class="hidden" style="background:#fee4e2;border:1px solid #fca5a5;color:#7f1d1d;border-radius:8px;padding:10px 12px;margin-top:14px"></div>
+  </div>
+</div>
+
+<!-- Main app -->
+<div id="app" class="hidden">
+  <aside id="sidebar">
+    <div class="brand">
+      <div class="logo">Bowlful</div>
+      <div class="tag">EAT WELL. LIVE MORE.</div>
+      <div class="sub2">Staff Database</div>
+    </div>
+    <nav id="nav" aria-label="Sections"></nav>
+    <div id="userBox"></div>
+  </aside>
+  <main id="main">
+    <div id="errorBar" class="hidden" role="alert"></div>
+    <div id="toast" class="hidden" role="status"></div>
+    <div id="view"></div>
+  </main>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
