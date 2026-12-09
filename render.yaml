@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: bowlful-database
+    env: node
+    plan: free
+    region: oregon
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: https://bowlful.ca,https://www.bowlful.ca
+      - key: APP_BASE_URL
+        sync: false
