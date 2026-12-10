@@ -78,11 +78,21 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
       const orderId = Number(meta.orderId);
       const customerId = Number(meta.customerId);
       if (orderId && customerId) {
+        // The card fingerprint lives on the charge inside the intent.
+        // It may be absent (older payloads); recordStripePayment copes
+        // with null, and confirmpayment can fill it in from its own lookup.
+        let cardFingerprint = null;
+        const charge =
+          intent.charges && intent.charges.data && intent.charges.data[0];
+        if (charge && charge.payment_method_details && charge.payment_method_details.card) {
+          cardFingerprint = charge.payment_method_details.card.fingerprint || null;
+        }
         await recordStripePayment({
           paymentIntentId: intent.id,
           orderId,
           customerId,
           amountCents: intent.amount,
+          cardFingerprint,
         });
       }
     }
