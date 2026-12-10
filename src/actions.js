@@ -12,7 +12,8 @@
  *   below, which a signed-in customer may also use for their OWN records
  *   only: createsubscription, saveorder, setselection, savedelivery,
  *   savecustomer (contact details only — never email or password),
- *   updatesubscriptionstatus (own plan only), and getcustomerportal
+ *   updatesubscriptionstatus (own plan only), createpaymentintent and
+ *   confirmpayment (Stripe, own order only), and getcustomerportal
  *   (customer session with matching id, or any staff session).
  * - If the body carries actorId it must equal the signed-in staff id.
  * - Owner-only: createstaff of an owner, role changes on owners,
@@ -27,6 +28,7 @@ const config = require('./config');
 const db = require('./db');
 const { hashPassword, verifyPassword } = require('./auth');
 const seed = require('./seed');
+const { getStripe } = require('./stripe');
 
 class ApiError extends Error {
   constructor(message, status = 400) {
@@ -302,6 +304,127 @@ function requireStaffOrOwnCustomer(args, ctx, customerId) {
 
 const PUBLIC_ACTIONS = new Set(['getbootstrap', 'signin', 'customersignin', 'customerregister', 'createowner']);
 
+// ---------- Stripe payments (test mode first) ----------
+// The website's checkout calls createpaymentintent after saving the order,
+// then confirmpayment after Stripe confirms the card. The webhook in
+// server.js records the same payment if it arrives first — recording is
+// idempotent on the Stripe payment-intent id, so a payment is never
+// recorded twice and an order is never charged twice.
+//
+// Stripe SDK errors (bad key, network down, card problems) must reach the
+// customer as a readable message, never a bare 500.
+function stripeErrorToApiError(err) {
+  if (err && err.type === 'StripeConnectionError') {
+    return new ApiError('Could not reach the payment service. Please try again.', 502);
+  }
+  if (err && (err.statusCode === 401 || err.statusCode === 403)) {
+    return new ApiError('Card payments are not set up correctly. Please tell Bowlful.', 500);
+  }
+  if (err && err.message) {
+    return new ApiError(err.message, 400);
+  }
+  return new ApiError('Payment failed. Please try again.', 400);
+}
+
+// Amounts are computed here from the subscription in the database, never
+// trusted from the browser: plan price (with the first-order deal when the
+// customer has never paid before and the plan is 5 meals/week) + breakfasts
+// ($5.99 each, x4 on a 4-week cycle) + delivery ($2.50 per delivery, 2 per
+// week / 8 per 4 weeks). This mirrors the website's totals exactly:
+// first order 5/week weekly $65.00 ($60 + $5 delivery), regular $74.99.
+
+async function hasPriorReceivedPayment(customerId) {
+  const res = await db.query(
+    `SELECT COUNT(*)::int AS n FROM payments WHERE customer_id=$1 AND status='received'`,
+    [customerId]
+  );
+  return res.rows[0].n > 0;
+}
+
+async function computeOrderTotalCents(subscription) {
+  const plan = config.planFor(subscription.meals_per_week, subscription.cycle);
+  if (!plan) fail('mealsPerWeek must be 5, 10, 15 or 20', 400);
+  const weeks = subscription.cycle === '4weeks' ? 4 : 1;
+  let planCents = plan.priceCents;
+  const firstOrder =
+    subscription.meals_per_week === 5 &&
+    !(await hasPriorReceivedPayment(subscription.customer_id));
+  if (firstOrder) {
+    planCents =
+      subscription.cycle === '4weeks'
+        ? config.FIRST_ORDER_FOUR_WEEK_CENTS
+        : config.FIRST_ORDER_WEEKLY_CENTS;
+  }
+  const breakfastCents =
+    (subscription.breakfast_per_week || 0) * config.BREAKFAST_CENTS_EACH * weeks;
+  const deliveryCents = config.DELIVERY_FEE_CENTS * 2 * weeks;
+  return {
+    amountCents: planCents + breakfastCents + deliveryCents,
+    firstOrder,
+    planCents,
+    breakfastCents,
+    deliveryCents,
+  };
+}
+
+async function loadOwnSubscriptionAndOrder(args, ctx) {
+  const subscriptionId = reqInt(args, 'subscriptionId', { min: 1 });
+  const orderId = reqInt(args, 'orderId', { min: 1 });
+  const sub = await db.query('SELECT * FROM subscriptions WHERE id=$1', [subscriptionId]);
+  if (!sub.rows[0]) fail('Subscription not found', 404);
+  requireStaffOrOwnCustomer(args, ctx, sub.rows[0].customer_id);
+  const ord = await db.query('SELECT * FROM orders WHERE id=$1', [orderId]);
+  if (!ord.rows[0]) fail('Order not found', 404);
+  if (ord.rows[0].customer_id !== sub.rows[0].customer_id) {
+    fail('Order does not belong to that subscription', 400);
+  }
+  if (ctx.customer && ord.rows[0].customer_id !== ctx.customer.id) {
+    fail('You can only change your own account', 403);
+  }
+  return { subscription: sub.rows[0], order: ord.rows[0] };
+}
+
+// Record a successful Stripe payment. Idempotent: a payment intent is only
+// ever recorded once, so the webhook and confirmpayment can both run safely.
+async function recordStripePayment({ paymentIntentId, orderId, customerId, amountCents }) {
+  const existing = await db.query(
+    'SELECT * FROM payments WHERE stripe_payment_intent_id=$1',
+    [paymentIntentId]
+  );
+  if (existing.rows[0]) {
+    const row = await withCustomerName('payments', existing.rows[0].id);
+    const ord = await db.query(
+      `SELECT o.*, c.name AS customer_name FROM orders o
+       JOIN customers c ON c.id = o.customer_id WHERE o.id=$1`,
+      [orderId]
+    );
+    return { payment: paymentRow(row), order: ord.rows[0] ? orderRow(ord.rows[0]) : null };
+  }
+  const orderRes = await db.query('SELECT order_ref FROM orders WHERE id=$1', [orderId]);
+  const ref = orderRes.rows[0] ? orderRes.rows[0].order_ref : '';
+  const paidDate = new Date().toISOString().slice(0, 10);
+  const res = await db.query(
+    `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id)
+     VALUES ($1,$2,'stripe','received',$3,$4,$5,$6) RETURNING *`,
+    [
+      customerId,
+      amountCents,
+      paidDate,
+      ref ? `Stripe payment for order #${ref}` : 'Stripe payment',
+      paymentIntentId,
+      orderId,
+    ]
+  );
+  await db.query(`UPDATE orders SET status='confirmed' WHERE id=$1`, [orderId]);
+  const row = await withCustomerName('payments', res.rows[0].id);
+  const ord = await db.query(
+    `SELECT o.*, c.name AS customer_name FROM orders o
+     JOIN customers c ON c.id = o.customer_id WHERE o.id=$1`,
+    [orderId]
+  );
+  return { payment: paymentRow(row), order: ord.rows[0] ? orderRow(ord.rows[0]) : null };
+}
+
 // ---------- handlers ----------
 const ACTIONS = {
   // ----- bootstrap / setup -----
@@ -532,6 +655,78 @@ const ACTIONS = {
   },
 
   // ----- subscriptions -----
+  // ----- Stripe payments (test mode first) -----
+  async createpaymentintent(args, ctx) {
+    const { subscription, order } = await loadOwnSubscriptionAndOrder(args, ctx);
+    if (order.status === 'confirmed') fail('This order is already paid', 400);
+    if (order.status === 'cancelled') fail('This order was cancelled', 400);
+    const alreadyPaid = await db.query(
+      `SELECT COUNT(*)::int AS n FROM payments
+       WHERE order_id=$1 AND status='received'`,
+      [order.id]
+    );
+    if (alreadyPaid.rows[0].n > 0) fail('This order is already paid', 400);
+    const total = await computeOrderTotalCents(subscription);
+    const stripe = getStripe();
+    if (!stripe) {
+      fail('Card payments are not set up yet. Ask Bowlful to add the Stripe keys.', 503);
+    }
+    let intent;
+    try {
+      intent = await stripe.paymentIntents.create({
+        amount: total.amountCents,
+        currency: 'cad',
+        description: `Bowlful order #${order.order_ref || order.id}`,
+        metadata: {
+          orderId: String(order.id),
+          subscriptionId: String(subscription.id),
+          customerId: String(order.customer_id),
+        },
+      });
+    } catch (err) {
+      throw stripeErrorToApiError(err);
+    }
+    return {
+      clientSecret: intent.client_secret,
+      paymentIntentId: intent.id,
+      amountCents: total.amountCents,
+      firstOrder: total.firstOrder,
+      currency: 'cad',
+    };
+  },
+  async confirmpayment(args, ctx) {
+    const paymentIntentId = reqStr(args, 'paymentIntentId', { min: 1, max: 100 });
+    const stripe = getStripe();
+    if (!stripe) {
+      fail('Card payments are not set up yet. Ask Bowlful to add the Stripe keys.', 503);
+    }
+    let intent;
+    try {
+      intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+    } catch (err) {
+      throw stripeErrorToApiError(err);
+    }
+    if (!intent || intent.status !== 'succeeded') {
+      fail('That payment has not succeeded yet', 400);
+    }
+    const meta = intent.metadata || {};
+    const orderId = Number(meta.orderId);
+    const customerId = Number(meta.customerId);
+    if (!orderId || !customerId) fail('That payment is not linked to a Bowlful order', 400);
+    requireStaffOrOwnCustomer(args, ctx, customerId);
+    const orderRes = await db.query('SELECT * FROM orders WHERE id=$1', [orderId]);
+    if (!orderRes.rows[0]) fail('Order not found', 404);
+    if (orderRes.rows[0].customer_id !== customerId) {
+      fail('That payment does not match this order', 400);
+    }
+    const recorded = await recordStripePayment({
+      paymentIntentId: intent.id,
+      orderId,
+      customerId,
+      amountCents: intent.amount,
+    });
+    return { payment: recorded.payment, order: recorded.order };
+  },
   async createsubscription(args, ctx) {
     const customerId = reqInt(args, 'customerId', { min: 1 });
     // A customer may only subscribe themself; staff may subscribe anyone.
@@ -1240,4 +1435,4 @@ async function withCustomerName(table, id) {
   return res.rows[0];
 }
 
-module.exports = { ACTIONS, PUBLIC_ACTIONS, ApiError };
+module.exports = { ACTIONS, PUBLIC_ACTIONS, ApiError, recordStripePayment, computeOrderTotalCents };
