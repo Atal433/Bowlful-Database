@@ -8,7 +8,11 @@
  * Auth model (matches the original's actorId contract):
  * - Public (no session): getbootstrap, signin, customersignin,
  *   customerregister, createowner (only while no staff exist yet).
- * - Staff session required: everything else, except getcustomerportal
+ * - Staff session required: everything else, except the website actions
+ *   below, which a signed-in customer may also use for their OWN records
+ *   only: createsubscription, saveorder, setselection, savedelivery,
+ *   savecustomer (contact details only — never email or password),
+ *   updatesubscriptionstatus (own plan only), and getcustomerportal
  *   (customer session with matching id, or any staff session).
  * - If the body carries actorId it must equal the signed-in staff id.
  * - Owner-only: createstaff of an owner, role changes on owners,
@@ -279,6 +283,23 @@ function requireOwner(ctx) {
   return staff;
 }
 
+// Customer-safe guard for the actions the public website calls as a
+// signed-in customer (createsubscription, saveorder, setselection,
+// savedelivery, savecustomer, updatesubscriptionstatus). Staff keep full
+// access, with the usual actorId check. A customer may only touch their OWN
+// records: the customerId passed in (or the customer who owns the loaded
+// order/subscription/delivery) must equal the signed-in customer's id.
+// Anyone else gets 401 (not signed in) or 403 (someone else's record).
+function requireStaffOrOwnCustomer(args, ctx, customerId) {
+  if (ctx.staff) {
+    requireStaff(ctx);
+    checkActorId(args, ctx);
+    return;
+  }
+  if (!ctx.customer) fail('Please sign in first', 401);
+  if (ctx.customer.id !== customerId) fail('You can only change your own account', 403);
+}
+
 const PUBLIC_ACTIONS = new Set(['getbootstrap', 'signin', 'customersignin', 'customerregister', 'createowner']);
 
 // ---------- handlers ----------
@@ -431,9 +452,23 @@ const ACTIONS = {
   },
 
   async savecustomer(args, ctx) {
-    const actor = requireStaff(ctx);
-    checkActorId(args, ctx);
-    void actor;
+    const id = optInt(args, 'id', { min: 1 });
+    // A signed-in customer may update their OWN contact details only
+    // (name, phone, address, city, postal code, notes). They cannot change
+    // their login email or password here, create a new customer, or touch
+    // anyone else's record. Staff keep the full form (including new
+    // customers and password resets).
+    const isSelfCustomer = !!ctx.customer && !!id && ctx.customer.id === id;
+    if (ctx.staff) {
+      const actor = requireStaff(ctx);
+      checkActorId(args, ctx);
+      void actor;
+    } else if (!isSelfCustomer) {
+      fail(
+        ctx.customer ? 'You can only change your own account' : 'Please sign in first',
+        ctx.customer ? 403 : 401
+      );
+    }
     const name = reqStr(args, 'name', { max: 80, min: 1 });
     const email = optStr(args, 'email', { max: 120 });
     const phone = optStr(args, 'phone', { max: 30 });
@@ -442,8 +477,17 @@ const ACTIONS = {
     const postalCode = optStr(args, 'postalCode', { max: 10 });
     const notes = optStr(args, 'notes', { max: 500 });
     const password = optStr(args, 'password', { max: 200 });
-    const id = optInt(args, 'id', { min: 1 });
     if (id) {
+      if (isSelfCustomer) {
+        // Email and password are never touched on the customer path.
+        const res = await db.query(
+          `UPDATE customers SET name=$1, phone=$2, address=$3, city=$4, postal_code=$5, notes=$6
+           WHERE id=$7 RETURNING *`,
+          [name, phone, address, city, postalCode, notes, id]
+        );
+        if (!res.rows[0]) fail('Customer not found', 404);
+        return { customer: customerRow(res.rows[0]) };
+      }
       const sets = ['name=$1', 'email=$2', 'phone=$3', 'address=$4', 'city=$5', 'postal_code=$6', 'notes=$7'];
       const params = [name, email.toLowerCase(), phone, address, city, postalCode, notes];
       if (password) {
@@ -489,9 +533,9 @@ const ACTIONS = {
 
   // ----- subscriptions -----
   async createsubscription(args, ctx) {
-    requireStaff(ctx);
-    checkActorId(args, ctx);
     const customerId = reqInt(args, 'customerId', { min: 1 });
+    // A customer may only subscribe themself; staff may subscribe anyone.
+    requireStaffOrOwnCustomer(args, ctx, customerId);
     const mealsPerWeek = reqInt(args, 'mealsPerWeek');
     const cycle = reqEnum(args, 'cycle', config.SUBSCRIPTION_CYCLES);
     const breakfastPerWeek = optInt(args, 'breakfastPerWeek', {
@@ -525,10 +569,18 @@ const ACTIONS = {
   },
 
   async updatesubscriptionstatus(args, ctx) {
-    requireStaff(ctx);
-    checkActorId(args, ctx);
     const subscriptionId = reqInt(args, 'subscriptionId', { min: 1 });
     const status = reqEnum(args, 'status', config.SUBSCRIPTION_STATUSES);
+    if (ctx.staff) {
+      requireStaff(ctx);
+      checkActorId(args, ctx);
+    } else {
+      // A customer may pause / cancel / resume only their own plan.
+      if (!ctx.customer) fail('Please sign in first', 401);
+      const sub = await db.query('SELECT id, customer_id FROM subscriptions WHERE id=$1', [subscriptionId]);
+      if (!sub.rows[0]) fail('Subscription not found', 404);
+      if (sub.rows[0].customer_id !== ctx.customer.id) fail('You can only change your own account', 403);
+    }
     const res = await db.query(
       'UPDATE subscriptions SET status=$1 WHERE id=$2 RETURNING *',
       [status, subscriptionId]
@@ -539,8 +591,6 @@ const ACTIONS = {
 
   // ----- orders & selections -----
   async saveorder(args, ctx) {
-    requireStaff(ctx);
-    checkActorId(args, ctx);
     const customerId = reqInt(args, 'customerId', { min: 1 });
     const weekStartDate = reqStr(args, 'weekStartDate', { max: 10, min: 4 });
     const subscriptionId = optInt(args, 'subscriptionId', { min: 1 });
@@ -548,6 +598,13 @@ const ACTIONS = {
     const notes = optStr(args, 'notes', { max: 500 });
     const id = optInt(args, 'id', { min: 1 });
     if (id) {
+      // Updating an existing order: it must belong to the caller.
+      const existing = await db.query('SELECT id, customer_id FROM orders WHERE id=$1', [id]);
+      if (!existing.rows[0]) fail('Order not found', 404);
+      requireStaffOrOwnCustomer(args, ctx, existing.rows[0].customer_id);
+      if (ctx.customer && customerId !== ctx.customer.id) {
+        fail('You can only change your own account', 403);
+      }
       const res = await db.query(
         'UPDATE orders SET status=$1, notes=$2 WHERE id=$3 RETURNING *',
         [status, notes, id]
@@ -559,6 +616,15 @@ const ACTIONS = {
         [id]
       );
       return { order: orderRow(row.rows[0]) };
+    }
+    requireStaffOrOwnCustomer(args, ctx, customerId);
+    if (subscriptionId) {
+      // A subscription attached to a new order must belong to the same customer.
+      const sub = await db.query('SELECT id, customer_id FROM subscriptions WHERE id=$1', [subscriptionId]);
+      if (!sub.rows[0]) fail('Subscription not found', 404);
+      if (ctx.customer && sub.rows[0].customer_id !== ctx.customer.id) {
+        fail('You can only change your own account', 403);
+      }
     }
     const customer = await db.query('SELECT id FROM customers WHERE id=$1', [customerId]);
     if (!customer.rows[0]) fail('Customer not found', 404);
@@ -587,14 +653,14 @@ const ACTIONS = {
   },
 
   async setselection(args, ctx) {
-    requireStaff(ctx);
-    checkActorId(args, ctx);
     const orderId = reqInt(args, 'orderId', { min: 1 });
     const menuItemId = reqInt(args, 'menuItemId', { min: 1 });
     const quantity = reqInt(args, 'quantity', { min: 0, max: 50 });
     const batch = reqEnum(args, 'batch', config.ORDER_BATCHES);
-    const order = await db.query('SELECT id FROM orders WHERE id=$1', [orderId]);
+    const order = await db.query('SELECT id, customer_id FROM orders WHERE id=$1', [orderId]);
     if (!order.rows[0]) fail('Order not found', 404);
+    // Meal picks belong to the order's customer only.
+    requireStaffOrOwnCustomer(args, ctx, order.rows[0].customer_id);
     const dish = await db.query('SELECT id FROM menu_items WHERE id=$1', [menuItemId]);
     if (!dish.rows[0]) fail('Dish not found', 404);
     if (quantity === 0) {
@@ -664,9 +730,9 @@ const ACTIONS = {
 
   // ----- deliveries -----
   async savedelivery(args, ctx) {
-    requireStaff(ctx);
-    checkActorId(args, ctx);
     const customerId = reqInt(args, 'customerId', { min: 1 });
+    // A customer may only create deliveries for themself.
+    requireStaffOrOwnCustomer(args, ctx, customerId);
     const deliveryDate = reqStr(args, 'deliveryDate', { max: 10, min: 4 });
     const batch = reqEnum(args, 'batch', config.ORDER_BATCHES);
     const address = optStr(args, 'address', { max: 200 });
@@ -679,8 +745,22 @@ const ACTIONS = {
     const id = optInt(args, 'id', { min: 1 });
     const customer = await db.query('SELECT id FROM customers WHERE id=$1', [customerId]);
     if (!customer.rows[0]) fail('Customer not found', 404);
+    if (orderId) {
+      // A delivery attached to an order must be for the caller's own order.
+      const ord = await db.query('SELECT id, customer_id FROM orders WHERE id=$1', [orderId]);
+      if (!ord.rows[0]) fail('Order not found', 404);
+      if (ctx.customer && ord.rows[0].customer_id !== ctx.customer.id) {
+        fail('You can only change your own account', 403);
+      }
+    }
     const fee = deliveryFeeCents === null ? config.DELIVERY_FEE_CENTS : deliveryFeeCents;
     if (id) {
+      // Updating an existing delivery: it must belong to the caller.
+      const existing = await db.query('SELECT id, customer_id FROM deliveries WHERE id=$1', [id]);
+      if (!existing.rows[0]) fail('Delivery not found', 404);
+      if (ctx.customer && existing.rows[0].customer_id !== ctx.customer.id) {
+        fail('You can only change your own account', 403);
+      }
       const res = await db.query(
         `UPDATE deliveries SET customer_id=$1, delivery_date=$2, batch=$3, address=$4, city=$5,
           order_id=$6, status=$7, driver_staff_id=$8, delivery_fee_cents=$9, notes=$10
