@@ -147,6 +147,8 @@ CREATE TABLE IF NOT EXISTS payments (
   status TEXT NOT NULL DEFAULT 'pending',
   paid_date TEXT NOT NULL DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
+  stripe_payment_intent_id TEXT,
+  order_id INTEGER REFERENCES orders(id),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS promotions (
@@ -209,6 +211,22 @@ CREATE INDEX IF NOT EXISTS idx_outbox_campaign ON email_outbox (campaign_id);
 
 async function initSchema() {
   await query(SCHEMA_SQL);
+  // Stripe columns for databases created before they existed (the live
+  // database already has a payments table). Best-effort only: a failure
+  // here must never stop the server from starting.
+  const stripeMigrations = [
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS stripe_payment_intent_id TEXT',
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS order_id INTEGER REFERENCES orders(id)',
+    'CREATE INDEX IF NOT EXISTS idx_payments_stripe_intent ON payments (stripe_payment_intent_id)',
+  ];
+  for (const sql of stripeMigrations) {
+    try {
+      await query(sql);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('Stripe migration skipped (non-fatal):', e.message);
+    }
+  }
 }
 
 async function close() {
