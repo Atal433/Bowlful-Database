@@ -107,6 +107,10 @@ module.exports = {
   // in code, chat or email.
   STRIPE_SECRET_KEY: env('STRIPE_SECRET_KEY', ''),
   STRIPE_WEBHOOK_SECRET: env('STRIPE_WEBHOOK_SECRET', ''),
+  // Resend (email verification codes). Free tier, API key from resend.com.
+  // The key lives in the host environment only — never in code, chat or email.
+  // Without it, sendverificationcode answers "email sending is not set up yet".
+  RESEND_API_KEY: env('RESEND_API_KEY', ''),
   APP_BASE_URL: env('APP_BASE_URL', ''),
   USE_PG_MEM: env('USE_PG_MEM', '') === '1',
 };
