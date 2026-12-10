@@ -91,6 +91,27 @@ function signOut() {
   $('#signPass').value = '';
 }
 
+/* ---------- Staff role rules ----------
+   Kitchen sees only Orders, Kitchen, Menu.
+   Driver sees only Delivery, Orders.
+   Support sees everything except Overview, Money, Staff & Roles, Reset Everything.
+   Admin sees everything except owner-only items; owner sees everything.
+   The server enforces the same rules in src/actions.js — hiding menu
+   items here is only cosmetic; it is never the only protection. */
+const ROLE_SECTIONS = {
+  kitchen: ['orders', 'kitchen', 'menu'],
+  driver: ['delivery', 'orders'],
+  support: ['customers', 'orders', 'kitchen', 'delivery', 'menu', 'promotions', 'content', 'email'],
+  admin: ['overview', 'customers', 'orders', 'kitchen', 'delivery', 'money', 'menu', 'promotions', 'content', 'email', 'staff'],
+  owner: ['overview', 'customers', 'orders', 'kitchen', 'delivery', 'money', 'menu', 'promotions', 'content', 'email', 'staff', 'reset'],
+};
+const DEFAULT_VIEW = { kitchen: 'orders', driver: 'delivery', support: 'customers', admin: 'overview', owner: 'overview' };
+function allowedSections() {
+  const role = state.staff && state.staff.role;
+  return ROLE_SECTIONS[role] || [];
+}
+function canSee(view) { return allowedSections().includes(view); }
+
 /* ---------- Navigation ---------- */
 const NAV = [
   { section: 'Run the business' },
@@ -110,7 +131,18 @@ const NAV = [
   { id: 'reset', label: 'Reset Everything', ownerOnly: true },
 ];
 function renderNav() {
-  $('#nav').innerHTML = NAV.filter(n => !n.ownerOnly || isOwner()).map(n =>
+  const allowed = allowedSections();
+  const items = NAV.filter(n => {
+    if (n.section) return true;
+    if (n.ownerOnly && !isOwner()) return false;
+    return allowed.includes(n.id);
+  }).filter((n, i, arr) => {
+    // Drop a section heading when nothing visible sits under it.
+    if (!n.section) return true;
+    const next = arr[i + 1];
+    return !!next && !next.section;
+  });
+  $('#nav').innerHTML = items.map(n =>
     n.section ? '<div class="nav-section">' + esc(n.section) + '</div>'
       : '<button type="button" data-view="' + n.id + '" class="' + (state.view === n.id ? 'active' : '') + '">' + esc(n.label) + '</button>'
   ).join('');
@@ -122,6 +154,11 @@ function renderUserBox() {
   $('#signOutBtn').addEventListener('click', signOut);
 }
 function go(view) {
+  // Never open a view the signed-in role is not allowed to see: fall back
+  // to that role's first section instead.
+  if (!canSee(view)) {
+    view = DEFAULT_VIEW[(state.staff && state.staff.role) || ''] || 'overview';
+  }
   state.view = view; showError(null);
   renderNav();
   const renderers = { overview, customers, menu, orders, kitchen, delivery, money: moneyView, email, promotions, content, staff, reset };
