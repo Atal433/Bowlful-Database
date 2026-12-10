@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS customers (
   postal_code TEXT NOT NULL DEFAULT '',
   notes TEXT NOT NULL DEFAULT '',
   password_hash TEXT,
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -149,6 +150,8 @@ CREATE TABLE IF NOT EXISTS payments (
   notes TEXT NOT NULL DEFAULT '',
   stripe_payment_intent_id TEXT,
   order_id INTEGER REFERENCES orders(id),
+  card_fingerprint TEXT,
+  was_first_order BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS promotions (
@@ -200,7 +203,28 @@ CREATE TABLE IF NOT EXISTS content_blocks (
   sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Email verification codes (customer sign-up). Only the SHA-256 hash of a
+-- code is stored, never the code itself. One row per code sent; a new code
+-- does not delete the old rows (they are needed for the per-hour limit).
+CREATE TABLE IF NOT EXISTS email_verification_codes (
+  id SERIAL PRIMARY KEY,
+  email TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ
+);
+-- Emails verified in the last 24 hours. The website verifies the code
+-- BEFORE the customer account exists, so the verification is remembered
+-- here and picked up when customerregister creates the account.
+CREATE TABLE IF NOT EXISTS verified_emails (
+  email TEXT PRIMARY KEY,
+  verified_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE INDEX IF NOT EXISTS idx_customers_email ON customers (lower(email));
+CREATE INDEX IF NOT EXISTS idx_verify_codes_email ON email_verification_codes (lower(email), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_card_fp ON payments (card_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders (customer_id);
 CREATE INDEX IF NOT EXISTS idx_orders_week ON orders (week_start_date);
 CREATE INDEX IF NOT EXISTS idx_selections_order ON order_selections (order_id);
@@ -225,6 +249,23 @@ async function initSchema() {
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error('Stripe migration skipped (non-fatal):', e.message);
+    }
+  }
+  // Email verification + card-fingerprint columns for databases created
+  // before they existed (same pattern as the Stripe columns above).
+  const verifyMigrations = [
+    'ALTER TABLE customers ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE',
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS card_fingerprint TEXT',
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS was_first_order BOOLEAN NOT NULL DEFAULT FALSE',
+    'CREATE INDEX IF NOT EXISTS idx_payments_card_fp ON payments (card_fingerprint)',
+    'CREATE INDEX IF NOT EXISTS idx_verify_codes_email ON email_verification_codes (lower(email), created_at DESC)',
+  ];
+  for (const sql of verifyMigrations) {
+    try {
+      await query(sql);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('Verification migration skipped (non-fatal):', e.message);
     }
   }
 }
