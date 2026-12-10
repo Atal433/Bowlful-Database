@@ -1,0 +1,41 @@
+# Friday meal-pick reminder — sends the "pick your meals" email to
+# customers who have not picked their meals yet.
+#
+# Runs every Friday at 8:00 AM Pacific. GitHub cron is in UTC and does not
+# shift for daylight saving, so 16:00 UTC is 8:00 AM in winter (PST) and
+# 9:00 AM in summer (PDT). The endpoint itself dedupes by week, so even
+# if this runs twice on the same Friday, the second run sends 0 emails.
+#
+# Needs one repo secret: FRIDAY_CRON_SECRET (same value as the Render env
+# var of the same name). Repo Settings > Secrets and variables > Actions >
+# New repository secret.
+name: Friday meal-pick reminder
+
+on:
+  schedule:
+    - cron: '0 16 * * 5'
+  workflow_dispatch: {}
+
+jobs:
+  send-reminder:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call the Friday reminder endpoint
+        run: |
+          echo "Calling the Bowlful backend (Render free plan may take a minute to wake up)..."
+          http_code=$(curl -s -o /tmp/friday-response.json -w '%{http_code}' \
+            -X POST https://bowlful-database.onrender.com/api/friday-reminder \
+            -H 'Content-Type: application/json' \
+            -H "x-cron-secret: ${{ secrets.FRIDAY_CRON_SECRET }}" \
+            -d '{}' \
+            --max-time 300)
+          echo "HTTP status: $http_code"
+          cat /tmp/friday-response.json
+          echo ""
+          if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+            echo "Friday reminder finished."
+            exit 0
+          else
+            echo "Friday reminder FAILED (HTTP $http_code)."
+            exit 1
+          fi
