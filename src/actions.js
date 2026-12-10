@@ -340,7 +340,7 @@ const PUBLIC_ACTIONS = new Set([
   'verifyemailcode',
 ]);
 
-// ---------- Stripe payments (test mode first) ----------
+// ---------- Stripe payments (live) ----------
 // The website's checkout calls createpaymentintent after saving the order,
 // then confirmpayment after Stripe confirms the card. The webhook in
 // server.js records the same payment if it arrives first — recording is
@@ -440,7 +440,10 @@ async function loadOwnSubscriptionAndOrder(args, ctx) {
 // Also stores the card fingerprint (Stripe's opaque id for the physical
 // card — never a card number) and whether this payment used the first-order
 // deal, so the anti-abuse gate can deny the deal to the same card again
-// under a different email.
+// under a different email. A unique partial index on (card_fingerprint)
+// WHERE was_first_order (see migration-card-fingerprint.sql) stops two
+// simultaneous first orders on the same card from both being recorded as
+// first orders; the second one is stored as a regular payment instead.
 async function recordStripePayment({ paymentIntentId, orderId, customerId, amountCents, cardFingerprint }) {
   const existing = await db.query(
     'SELECT * FROM payments WHERE stripe_payment_intent_id=$1',
@@ -471,30 +474,52 @@ async function recordStripePayment({ paymentIntentId, orderId, customerId, amoun
   const ref = orderRes.rows[0] ? orderRes.rows[0].order_ref : '';
   // Was this the customer's first received payment on a 5-meals/week plan?
   // That is exactly the first-order deal rule, so this payment is the one
-  // the card-fingerprint gate must remember.
+  // the card-fingerprint gate must remember. A payment only counts as a
+  // first order when BOTH are true: the customer has never paid before
+  // AND this card has never received a first order (under any email).
+  // Checking the card here is the backstop — the amount was already
+  // decided when the payment intent was created, but the recorded row
+  // must still tell the truth, or the gate would forget the card.
   let wasFirstOrder = false;
   const subscriptionId = orderRes.rows[0] ? orderRes.rows[0].subscription_id : null;
   if (subscriptionId) {
     const subRes = await db.query('SELECT meals_per_week FROM subscriptions WHERE id=$1', [subscriptionId]);
     if (subRes.rows[0] && subRes.rows[0].meals_per_week === 5) {
-      wasFirstOrder = !(await hasPriorReceivedPayment(customerId));
+      wasFirstOrder =
+        !(await hasPriorReceivedPayment(customerId)) &&
+        !(await hasFirstOrderByCard(cardFingerprint));
     }
   }
   const paidDate = new Date().toISOString().slice(0, 10);
-  const res = await db.query(
-    `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id, card_fingerprint, was_first_order)
-     VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,$8) RETURNING *`,
-    [
-      customerId,
-      amountCents,
-      paidDate,
-      ref ? `Stripe payment for order #${ref}` : 'Stripe payment',
-      paymentIntentId,
-      orderId,
-      cardFingerprint || null,
-      wasFirstOrder,
-    ]
-  );
+  const insertPayment = (first) =>
+    db.query(
+      `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id, card_fingerprint, was_first_order)
+       VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [
+        customerId,
+        amountCents,
+        paidDate,
+        ref ? `Stripe payment for order #${ref}` : 'Stripe payment',
+        paymentIntentId,
+        orderId,
+        cardFingerprint || null,
+        first,
+      ]
+    );
+  let res;
+  try {
+    res = await insertPayment(wasFirstOrder);
+  } catch (err) {
+    // Two checkouts with the same card at the exact same moment: the
+    // unique first-order index let the first one through and rejected
+    // this one. Record this payment as a regular payment instead — the
+    // money is still recorded, the deal is just not counted twice.
+    if (err && err.code === '23505' && wasFirstOrder) {
+      res = await insertPayment(false);
+    } else {
+      throw err;
+    }
+  }
   await db.query(`UPDATE orders SET status='confirmed' WHERE id=$1`, [orderId]);
   const row = await withCustomerName('payments', res.rows[0].id);
   const ord = await db.query(
@@ -773,7 +798,7 @@ const ACTIONS = {
     return verify.verifyEmailCode(args);
   },
 
-  // ----- Stripe payments (test mode first) -----
+  // ----- Stripe payments (live) -----
   async createpaymentintent(args, ctx) {
     const { subscription, order } = await loadOwnSubscriptionAndOrder(args, ctx);
     if (order.status === 'confirmed') fail('This order is already paid', 400);
@@ -788,22 +813,27 @@ const ACTIONS = {
     if (!stripe) {
       fail('Card payments are not set up yet. Ask Bowlful to add the Stripe keys.', 503);
     }
-    // Optional: the website can pass the Stripe payment method it just
-    // created from the card, so the first-order deal can be checked against
-    // the card's fingerprint BEFORE the amount is fixed. Without it, the
-    // fingerprint is still recorded when the payment succeeds, so the gate
-    // blocks the same card from the next order on.
-    let cardFingerprint = null;
+    // Required: the website creates a Stripe payment method from the
+    // card first and passes its id, so the first-order deal can be checked
+    // against the card's fingerprint BEFORE the amount is fixed. Without a
+    // card the deal cannot be checked, so no payment intent is created at
+    // all — this stops the same card claiming the deal again under a new
+    // email, even through a direct API call.
     const paymentMethodId = optStr(args, 'paymentMethodId', { max: 100 });
-    if (paymentMethodId) {
-      try {
-        const pm = await stripe.paymentMethods.retrieve(paymentMethodId);
-        if (pm && pm.type === 'card' && pm.card && pm.card.fingerprint) {
-          cardFingerprint = pm.card.fingerprint;
-        }
-      } catch (err) {
-        throw stripeErrorToApiError(err);
+    if (!paymentMethodId) {
+      fail('Add your card details first, then try again.', 400);
+    }
+    let cardFingerprint = null;
+    try {
+      const pm = await stripe.paymentMethods.retrieve(paymentMethodId);
+      if (pm && pm.type === 'card' && pm.card && pm.card.fingerprint) {
+        cardFingerprint = pm.card.fingerprint;
       }
+    } catch (err) {
+      throw stripeErrorToApiError(err);
+    }
+    if (!cardFingerprint) {
+      fail('We could not read your card. Please check the card and try again.', 400);
     }
     const total = await computeOrderTotalCents(subscription, cardFingerprint);
     let intent;
