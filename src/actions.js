@@ -1,13 +1,15 @@
 'use strict';
 /**
- * The 38 published actions of the Bowlful Database, rebuilt as Express
+ * The 40 published actions of the Bowlful Database, rebuilt as Express
  * handlers. Every handler takes (args, ctx) where ctx = { staff, customer }
  * from the session cookie. Responses are plain data; server.js wraps them
  * in { ok: true }.
  *
  * Auth model (matches the original's actorId contract):
  * - Public (no session): getbootstrap, signin, customersignin,
- *   customerregister, createowner (only while no staff exist yet).
+ *   customerregister, createowner (only while no staff exist yet),
+ *   sendverificationcode, verifyemailcode (email verification for sign-up;
+ *   rate-limited, and the code is never returned or logged).
  * - Staff session required: everything else, except the website actions
  *   below, which a signed-in customer may also use for their OWN records
  *   only: createsubscription, saveorder, setselection, savedelivery,
@@ -43,6 +45,7 @@ const db = require('./db');
 const { hashPassword, verifyPassword } = require('./auth');
 const seed = require('./seed');
 const { getStripe } = require('./stripe');
+const verify = require('./verify');
 
 class ApiError extends Error {
   constructor(message, status = 400) {
@@ -123,6 +126,7 @@ function customerRow(r) {
     postalCode: r.postal_code || '',
     notes: r.notes || '',
     hasPassword: !!r.password_hash,
+    emailVerified: !!r.email_verified,
     createdAt: r.created_at,
   };
 }
@@ -206,6 +210,8 @@ function paymentRow(r) {
     status: r.status,
     paidDate: r.paid_date || '',
     notes: r.notes || '',
+    cardFingerprint: r.card_fingerprint || '',
+    wasFirstOrder: !!r.was_first_order,
     createdAt: r.created_at,
   };
 }
@@ -323,7 +329,15 @@ function requireStaffOrOwnCustomer(args, ctx, customerId, staffRoles) {
   if (ctx.customer.id !== customerId) fail('You can only change your own account', 403);
 }
 
-const PUBLIC_ACTIONS = new Set(['getbootstrap', 'signin', 'customersignin', 'customerregister', 'createowner']);
+const PUBLIC_ACTIONS = new Set([
+  'getbootstrap',
+  'signin',
+  'customersignin',
+  'customerregister',
+  'createowner',
+  'sendverificationcode',
+  'verifyemailcode',
+]);
 
 // ---------- Stripe payments (test mode first) ----------
 // The website's checkout calls createpaymentintent after saving the order,
@@ -362,14 +376,29 @@ async function hasPriorReceivedPayment(customerId) {
   return res.rows[0].n > 0;
 }
 
-async function computeOrderTotalCents(subscription) {
+// Anti-abuse gate: has this card already received a first-order deal?
+// A card fingerprint is Stripe's opaque id for one physical card — it is
+// not a card number and cannot be used to charge anything. If it already
+// got a first order (under any email), the deal is denied again.
+async function hasFirstOrderByCard(cardFingerprint) {
+  if (!cardFingerprint) return false;
+  const res = await db.query(
+    `SELECT COUNT(*)::int AS n FROM payments
+     WHERE card_fingerprint=$1 AND status='received' AND was_first_order=TRUE`,
+    [cardFingerprint]
+  );
+  return res.rows[0].n > 0;
+}
+
+async function computeOrderTotalCents(subscription, cardFingerprint) {
   const plan = config.planFor(subscription.meals_per_week, subscription.cycle);
   if (!plan) fail('mealsPerWeek must be 5, 10, 15 or 20', 400);
   const weeks = subscription.cycle === '4weeks' ? 4 : 1;
   let planCents = plan.priceCents;
   const firstOrder =
     subscription.meals_per_week === 5 &&
-    !(await hasPriorReceivedPayment(subscription.customer_id));
+    !(await hasPriorReceivedPayment(subscription.customer_id)) &&
+    !(await hasFirstOrderByCard(cardFingerprint));
   if (firstOrder) {
     planCents =
       subscription.cycle === '4weeks'
@@ -407,12 +436,25 @@ async function loadOwnSubscriptionAndOrder(args, ctx) {
 
 // Record a successful Stripe payment. Idempotent: a payment intent is only
 // ever recorded once, so the webhook and confirmpayment can both run safely.
-async function recordStripePayment({ paymentIntentId, orderId, customerId, amountCents }) {
+// Also stores the card fingerprint (Stripe's opaque id for the physical
+// card — never a card number) and whether this payment used the first-order
+// deal, so the anti-abuse gate can deny the deal to the same card again
+// under a different email.
+async function recordStripePayment({ paymentIntentId, orderId, customerId, amountCents, cardFingerprint }) {
   const existing = await db.query(
     'SELECT * FROM payments WHERE stripe_payment_intent_id=$1',
     [paymentIntentId]
   );
   if (existing.rows[0]) {
+    // The payment is already recorded; fill in the fingerprint if this call
+    // knows it and the stored row does not (webhook and confirmpayment each
+    // see the card through a different Stripe object).
+    if (cardFingerprint && !existing.rows[0].card_fingerprint) {
+      await db.query('UPDATE payments SET card_fingerprint=$1 WHERE id=$2', [
+        cardFingerprint,
+        existing.rows[0].id,
+      ]);
+    }
     const row = await withCustomerName('payments', existing.rows[0].id);
     const ord = await db.query(
       `SELECT o.*, c.name AS customer_name FROM orders o
@@ -421,12 +463,26 @@ async function recordStripePayment({ paymentIntentId, orderId, customerId, amoun
     );
     return { payment: paymentRow(row), order: ord.rows[0] ? orderRow(ord.rows[0]) : null };
   }
-  const orderRes = await db.query('SELECT order_ref FROM orders WHERE id=$1', [orderId]);
+  const orderRes = await db.query(
+    `SELECT o.order_ref, o.subscription_id FROM orders o WHERE o.id=$1`,
+    [orderId]
+  );
   const ref = orderRes.rows[0] ? orderRes.rows[0].order_ref : '';
+  // Was this the customer's first received payment on a 5-meals/week plan?
+  // That is exactly the first-order deal rule, so this payment is the one
+  // the card-fingerprint gate must remember.
+  let wasFirstOrder = false;
+  const subscriptionId = orderRes.rows[0] ? orderRes.rows[0].subscription_id : null;
+  if (subscriptionId) {
+    const subRes = await db.query('SELECT meals_per_week FROM subscriptions WHERE id=$1', [subscriptionId]);
+    if (subRes.rows[0] && subRes.rows[0].meals_per_week === 5) {
+      wasFirstOrder = !(await hasPriorReceivedPayment(customerId));
+    }
+  }
   const paidDate = new Date().toISOString().slice(0, 10);
   const res = await db.query(
-    `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id)
-     VALUES ($1,$2,'stripe','received',$3,$4,$5,$6) RETURNING *`,
+    `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id, card_fingerprint, was_first_order)
+     VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,$8) RETURNING *`,
     [
       customerId,
       amountCents,
@@ -434,6 +490,8 @@ async function recordStripePayment({ paymentIntentId, orderId, customerId, amoun
       ref ? `Stripe payment for order #${ref}` : 'Stripe payment',
       paymentIntentId,
       orderId,
+      cardFingerprint || null,
+      wasFirstOrder,
     ]
   );
   await db.query(`UPDATE orders SET status='confirmed' WHERE id=$1`, [orderId]);
@@ -574,14 +632,22 @@ const ACTIONS = {
          WHERE id=$7 RETURNING *`,
         [name, hashPassword(password), address, city, phone, postalCode, row.id]
       );
-      return { customer: customerRow(res.rows[0]) };
+      // If the website verified this email's code in the last 24 hours,
+      // the new login counts as verified.
+      await verify.applyRecentVerification(email);
+      const fresh = await db.query('SELECT * FROM customers WHERE id=$1', [res.rows[0].id]);
+      return { customer: customerRow(fresh.rows[0]) };
     }
     const res = await db.query(
       `INSERT INTO customers (name, email, phone, address, city, postal_code, password_hash)
        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
       [name, email.toLowerCase(), phone, address, city, postalCode, hashPassword(password)]
     );
-    return { customer: customerRow(res.rows[0]) };
+    // If the website verified this email's code in the last 24 hours,
+    // the new account counts as verified.
+    await verify.applyRecentVerification(email);
+    const fresh = await db.query('SELECT * FROM customers WHERE id=$1', [res.rows[0].id]);
+    return { customer: customerRow(fresh.rows[0]) };
   },
 
   async customersignin(args) {
@@ -676,6 +742,18 @@ const ACTIONS = {
   },
 
   // ----- subscriptions -----
+  // ----- email verification (customer sign-up) -----
+  // Public: the code step runs before the account exists, so no session.
+  // The website calls sendverificationcode after the Register form, shows
+  // the 6-digit code box, then verifyemailcode. The code itself is never
+  // returned here and never logged (see src/verify.js).
+  async sendverificationcode(args) {
+    return verify.sendVerificationCode(args);
+  },
+  async verifyemailcode(args) {
+    return verify.verifyEmailCode(args);
+  },
+
   // ----- Stripe payments (test mode first) -----
   async createpaymentintent(args, ctx) {
     const { subscription, order } = await loadOwnSubscriptionAndOrder(args, ctx);
@@ -687,11 +765,28 @@ const ACTIONS = {
       [order.id]
     );
     if (alreadyPaid.rows[0].n > 0) fail('This order is already paid', 400);
-    const total = await computeOrderTotalCents(subscription);
     const stripe = getStripe();
     if (!stripe) {
       fail('Card payments are not set up yet. Ask Bowlful to add the Stripe keys.', 503);
     }
+    // Optional: the website can pass the Stripe payment method it just
+    // created from the card, so the first-order deal can be checked against
+    // the card's fingerprint BEFORE the amount is fixed. Without it, the
+    // fingerprint is still recorded when the payment succeeds, so the gate
+    // blocks the same card from the next order on.
+    let cardFingerprint = null;
+    const paymentMethodId = optStr(args, 'paymentMethodId', { max: 100 });
+    if (paymentMethodId) {
+      try {
+        const pm = await stripe.paymentMethods.retrieve(paymentMethodId);
+        if (pm && pm.type === 'card' && pm.card && pm.card.fingerprint) {
+          cardFingerprint = pm.card.fingerprint;
+        }
+      } catch (err) {
+        throw stripeErrorToApiError(err);
+      }
+    }
+    const total = await computeOrderTotalCents(subscription, cardFingerprint);
     let intent;
     try {
       intent = await stripe.paymentIntents.create({
@@ -740,11 +835,26 @@ const ACTIONS = {
     if (orderRes.rows[0].customer_id !== customerId) {
       fail('That payment does not match this order', 400);
     }
+    // The card fingerprint lives on the charge, not on the payment intent.
+    // A failed lookup must never block recording the payment — the webhook
+    // may still capture the fingerprint from its own copy of the charge.
+    let cardFingerprint = null;
+    if (intent.latest_charge) {
+      try {
+        const charge = await stripe.charges.retrieve(intent.latest_charge);
+        if (charge && charge.payment_method_details && charge.payment_method_details.card) {
+          cardFingerprint = charge.payment_method_details.card.fingerprint || null;
+        }
+      } catch (_) {
+        cardFingerprint = null;
+      }
+    }
     const recorded = await recordStripePayment({
       paymentIntentId: intent.id,
       orderId,
       customerId,
       amountCents: intent.amount,
+      cardFingerprint,
     });
     return { payment: recorded.payment, order: recorded.order };
   },
@@ -1426,6 +1536,8 @@ const ACTIONS = {
     // One TRUNCATE per table (a single multi-table TRUNCATE is valid
     // Postgres, but per-table keeps the local test emulator happy too).
     const tables = [
+      'email_verification_codes',
+      'verified_emails',
       'email_outbox',
       'email_campaigns',
       'email_automations',
