@@ -46,6 +46,7 @@ const { hashPassword, verifyPassword } = require('./auth');
 const seed = require('./seed');
 const { getStripe } = require('./stripe');
 const verify = require('./verify');
+const emails = require('./emails');
 
 class ApiError extends Error {
   constructor(message, status = 400) {
@@ -634,8 +635,17 @@ const ACTIONS = {
       );
       // If the website verified this email's code in the last 24 hours,
       // the new login counts as verified.
-      await verify.applyRecentVerification(email);
+      const wasVerified = await verify.applyRecentVerification(email);
       const fresh = await db.query('SELECT * FROM customers WHERE id=$1', [res.rows[0].id]);
+      // Welcome email, once per email: only for a real sign-up (Get Started)
+      // whose email was just verified. Never blocks sign-up — if sending
+      // fails, the account is still created and the failure is only logged.
+      if (wasVerified) {
+        emails.sendWelcomeEmail(email).catch((e) => {
+          // eslint-disable-next-line no-console
+          console.error('Welcome email failed (non-fatal):', e.message);
+        });
+      }
       return { customer: customerRow(fresh.rows[0]) };
     }
     const res = await db.query(
@@ -645,8 +655,17 @@ const ACTIONS = {
     );
     // If the website verified this email's code in the last 24 hours,
     // the new account counts as verified.
-    await verify.applyRecentVerification(email);
+    const wasVerified = await verify.applyRecentVerification(email);
     const fresh = await db.query('SELECT * FROM customers WHERE id=$1', [res.rows[0].id]);
+    // Welcome email, once per email: only for a real sign-up (Get Started)
+    // whose email was just verified. Never blocks sign-up — if sending
+    // fails, the account is still created and the failure is only logged.
+    if (wasVerified) {
+      emails.sendWelcomeEmail(email).catch((e) => {
+        // eslint-disable-next-line no-console
+        console.error('Welcome email failed (non-fatal):', e.message);
+      });
+    }
     return { customer: customerRow(fresh.rows[0]) };
   },
 
@@ -1538,6 +1557,7 @@ const ACTIONS = {
     const tables = [
       'email_verification_codes',
       'verified_emails',
+      'email_send_log',
       'email_outbox',
       'email_campaigns',
       'email_automations',
@@ -1569,4 +1589,4 @@ async function withCustomerName(table, id) {
   return res.rows[0];
 }
 
-module.exports = { ACTIONS, PUBLIC_ACTIONS, ApiError, recordStripePayment, computeOrderTotalCents };
+module.exports = { ACTIONS, PUBLIC_ACTIONS, ApiError, recordStripePayment, computeOrderTotalCents, fridayNoPickCustomers };
