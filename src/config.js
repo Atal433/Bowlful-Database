@@ -111,6 +111,11 @@ module.exports = {
   // The key lives in the host environment only — never in code, chat or email.
   // Without it, sendverificationcode answers "email sending is not set up yet".
   RESEND_API_KEY: env('RESEND_API_KEY', ''),
+  // Friday reminder cron secret. GitHub Actions sends this in the
+  // x-cron-secret header when it calls /api/friday-reminder. The value
+  // lives in the host environment (and as a GitHub repo secret) only —
+  // never in code, chat or email. Without it, the endpoint answers 503.
+  FRIDAY_CRON_SECRET: env('FRIDAY_CRON_SECRET', ''),
   APP_BASE_URL: env('APP_BASE_URL', ''),
   USE_PG_MEM: env('USE_PG_MEM', '') === '1',
 };
