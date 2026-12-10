@@ -12,6 +12,9 @@
  *   PORT            set by Render; defaults to 3000
  *   CORS_ORIGINS    comma-separated origins allowed to call the API
  *   APP_BASE_URL    this service's own public URL
+ *   FRIDAY_CRON_SECRET  shared secret for the Friday reminder cron
+ *                     (same value in Render env vars and as a GitHub
+ *                     repo secret); without it /api/friday-reminder 503s
  *
  * Local test: USE_PG_MEM=1 runs against an in-memory Postgres emulator
  * instead of a real database. Never used in production.
@@ -23,6 +26,7 @@ const db = require('./src/db');
 const auth = require('./src/auth');
 const { ACTIONS, PUBLIC_ACTIONS, ApiError, recordStripePayment } = require('./src/actions');
 const { getStripe } = require('./src/stripe');
+const { sendFridayReminder } = require('./src/emails');
 
 const app = express();
 app.disable('x-powered-by');
@@ -159,6 +163,31 @@ function sessionFor(ctx) {
   // Handlers receive { staff, customer } resolved from the session.
   return ctx;
 }
+
+// Friday meal-pick reminder — called by GitHub Actions every Friday at
+// 8:00 AM Pacific. Registered before /api/:action so the catch-all does
+// not swallow it. Protected by a shared secret (FRIDAY_CRON_SECRET in
+// Render + the same value as a GitHub repo secret). No session needed;
+// the secret IS the auth, and it travels in the x-cron-secret header
+// (a cronSecret body field works too). Never log the secret.
+app.post('/api/friday-reminder', async (req, res) => {
+  const secret = config.FRIDAY_CRON_SECRET;
+  if (!secret) {
+    return res.status(503).json({ ok: false, error: 'Friday reminder is not set up yet (missing FRIDAY_CRON_SECRET)' });
+  }
+  const given = req.headers['x-cron-secret'] || (req.body && req.body.cronSecret) || '';
+  if (given !== secret) {
+    return res.status(401).json({ ok: false, error: 'Wrong or missing reminder secret' });
+  }
+  try {
+    const summary = await sendFridayReminder();
+    return res.json({ ok: true, ...summary });
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Friday reminder failed:', e.message);
+    return res.status(500).json({ ok: false, error: 'Friday reminder failed. Please try again.' });
+  }
+});
 
 // Sign-out MUST be registered before the /api/:action route below.
 // Express matches routes in registration order, and /api/:action would
