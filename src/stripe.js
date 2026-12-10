@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Stripe client (test mode first).
+ * Stripe client (live).
  *
  * The secret key comes from the host environment only (STRIPE_SECRET_KEY).
  * getStripe() returns null when no key is configured, so the API can answer
