@@ -17,6 +17,11 @@ const PLANS = [
 const BREAKFAST_CENTS_EACH = 599;
 const BREAKFAST_MAX_PER_WEEK = 5;
 
+// First-order deal (matches the website exactly): 5 meals/week only, first
+// order only — weekly $60.00 (was $69.99) and 4 weeks $199.00 (was $249.99).
+const FIRST_ORDER_WEEKLY_CENTS = 6000;
+const FIRST_ORDER_FOUR_WEEK_CENTS = 19900;
+
 // Delivery: flat $2.50 per delivery, every area. No free-delivery cities.
 const DELIVERY_FEE_CENTS = 250;
 const FREE_DELIVERY_CITIES = [];
@@ -69,6 +74,8 @@ module.exports = {
   PLANS,
   BREAKFAST_CENTS_EACH,
   BREAKFAST_MAX_PER_WEEK,
+  FIRST_ORDER_WEEKLY_CENTS,
+  FIRST_ORDER_FOUR_WEEK_CENTS,
   DELIVERY_FEE_CENTS,
   FREE_DELIVERY_CITIES,
   DELIVERY_LOOP,
@@ -96,6 +103,10 @@ module.exports = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  // Stripe (test mode first). Keys live in the host environment only — never
+  // in code, chat or email.
+  STRIPE_SECRET_KEY: env('STRIPE_SECRET_KEY', ''),
+  STRIPE_WEBHOOK_SECRET: env('STRIPE_WEBHOOK_SECRET', ''),
   APP_BASE_URL: env('APP_BASE_URL', ''),
   USE_PG_MEM: env('USE_PG_MEM', '') === '1',
 };
