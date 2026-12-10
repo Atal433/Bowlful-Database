@@ -21,11 +21,18 @@ const express = require('express');
 const config = require('./src/config');
 const db = require('./src/db');
 const auth = require('./src/auth');
-const { ACTIONS, PUBLIC_ACTIONS, ApiError } = require('./src/actions');
+const { ACTIONS, PUBLIC_ACTIONS, ApiError, recordStripePayment } = require('./src/actions');
+const { getStripe } = require('./src/stripe');
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '15mb' }));
+const jsonParser = express.json({ limit: '15mb' });
+// The Stripe webhook needs its raw body to verify the signature, so the
+// JSON parser must not consume it first.
+app.use((req, res, next) => {
+  if (req.path === '/api/stripe-webhook') return next();
+  return jsonParser(req, res, next);
+});
 
 // CORS â€” only the allowed origins, with credentials (session cookie).
 app.use((req, res, next) => {
@@ -38,6 +45,55 @@ app.use((req, res, next) => {
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   return next();
+});
+
+// Stripe webhook — verifies the Stripe signature with the webhook secret
+// from the environment. Registered before the JSON body parser runs and
+// before /api/:action, so the raw body survives for signature verification
+// and the route is not swallowed by the catch-all action route.
+app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  const stripe = getStripe();
+  const secret = config.STRIPE_WEBHOOK_SECRET;
+  if (!stripe || !secret) {
+    // eslint-disable-next-line no-console
+    console.error('Stripe webhook is not configured (missing key or secret)');
+    return res.status(400).json({ ok: false, error: 'Stripe webhook is not configured' });
+  }
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      req.headers['stripe-signature'],
+      secret
+    );
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Stripe webhook signature check failed:', e.message);
+    return res.status(400).json({ ok: false, error: 'Invalid webhook signature' });
+  }
+  try {
+    if (event.type === 'payment_intent.succeeded') {
+      const intent = event.data.object;
+      const meta = intent.metadata || {};
+      const orderId = Number(meta.orderId);
+      const customerId = Number(meta.customerId);
+      if (orderId && customerId) {
+        await recordStripePayment({
+          paymentIntentId: intent.id,
+          orderId,
+          customerId,
+          amountCents: intent.amount,
+        });
+      }
+    }
+    // payment_intent.payment_failed and anything else: nothing is saved as
+    // paid. Stripe retries failed webhook deliveries on its own.
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Stripe webhook handling failed:', e);
+    return res.status(500).json({ ok: false, error: 'Webhook handling failed' });
+  }
+  return res.json({ received: true });
 });
 
 app.get('/health', (req, res) => res.json({ ok: true }));
