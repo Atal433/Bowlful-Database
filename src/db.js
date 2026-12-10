@@ -222,6 +222,26 @@ CREATE TABLE IF NOT EXISTS verified_emails (
   email TEXT PRIMARY KEY,
   verified_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Log of automated emails actually sent (welcome + Friday reminder).
+-- One row per email sent. The UNIQUE key is the dedupe guard: a welcome
+-- is (kind='welcome', email, week_key=''), a Friday reminder is
+-- (kind='friday_reminder', email, week_key=<Monday of that week>), so a
+-- second send in the same week is refused by the database itself.
+CREATE TABLE IF NOT EXISTS email_send_log (
+  id SERIAL PRIMARY KEY,
+  kind TEXT NOT NULL,
+  email TEXT NOT NULL,
+  week_key TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'sent',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- The dedupe guard, as a separate unique index (not an inline UNIQUE:
+-- the local test emulator cannot parse an inline multi-column UNIQUE).
+-- On real Postgres this refuses a second row for the same
+-- (kind, email, week_key), so a welcome can never send twice and a
+-- Friday reminder can never send twice in the same week.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_send_log_dedupe ON email_send_log (kind, email, week_key);
+CREATE INDEX IF NOT EXISTS idx_email_send_log_email ON email_send_log (lower(email), kind);
 CREATE INDEX IF NOT EXISTS idx_customers_email ON customers (lower(email));
 CREATE INDEX IF NOT EXISTS idx_verify_codes_email ON email_verification_codes (lower(email), created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_payments_card_fp ON payments (card_fingerprint);
@@ -266,6 +286,28 @@ async function initSchema() {
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error('Verification migration skipped (non-fatal):', e.message);
+    }
+  }
+  // Automated-email log (welcome + Friday reminder) for databases created
+  // before it existed (same pattern as the Stripe/verify columns above).
+  const emailLogMigrations = [
+    `CREATE TABLE IF NOT EXISTS email_send_log (
+      id SERIAL PRIMARY KEY,
+      kind TEXT NOT NULL,
+      email TEXT NOT NULL,
+      week_key TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'sent',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`,
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_email_send_log_dedupe ON email_send_log (kind, email, week_key)',
+    'CREATE INDEX IF NOT EXISTS idx_email_send_log_email ON email_send_log (lower(email), kind)',
+  ];
+  for (const sql of emailLogMigrations) {
+    try {
+      await query(sql);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('Email log migration skipped (non-fatal):', e.message);
     }
   }
 }
