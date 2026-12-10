@@ -89,16 +89,25 @@ function parseCookies(req) {
   return out;
 }
 
+// The website (bowlful.ca) calls this API (onrender.com) cross-site, so the
+// session cookie MUST be SameSite=None; Secure. A SameSite=Lax cookie is
+// stored by the browser but never sent back on cross-site fetch calls, so a
+// customer who just registered could never load their account afterwards
+// ("account created but we cannot load in"). Secure is forced always —
+// never only when NODE_ENV is production — because the host may not set
+// NODE_ENV at all, and browsers reject a SameSite=None cookie that is not
+// Secure.
 function sessionCookieHeader(token) {
-  const secure = config.NODE_ENV === 'production' ? '; Secure' : '';
   return (
     `${SESSION_COOKIE}=${encodeURIComponent(token)}; HttpOnly; Path=/; ` +
-    `Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}; SameSite=Lax${secure}`
+    `Max-Age=${Math.floor(SESSION_MAX_AGE_MS / 1000)}; SameSite=None; Secure`
   );
 }
 
 function clearSessionCookieHeader() {
-  return `${SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax`;
+  // Clearing must use the same flags as setting, or the browser will not
+  // remove the cookie.
+  return `${SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=None; Secure`;
 }
 
 function readSession(req) {
