@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Bowlful Database — standalone back office server.
+ * Bowlful Database â€” standalone back office server.
  *
  * Serves the staff dashboard (public/) and the API at POST /api/<action>.
  * Public read helpers for the future website wiring live under /api/public/*.
@@ -27,7 +27,7 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '15mb' }));
 
-// CORS — only the allowed origins, with credentials (session cookie).
+// CORS â€” only the allowed origins, with credentials (session cookie).
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin && config.CORS_ORIGINS.includes(origin)) {
@@ -93,6 +93,14 @@ function sessionFor(ctx) {
   // Handlers receive { staff, customer } resolved from the session.
   return ctx;
 }
+
+// Sign-out MUST be registered before the /api/:action route below.
+// Express matches routes in registration order, and /api/:action would
+// swallow POST /api/signout first and answer 404 "Unknown action: signout".
+app.post('/api/signout', (req, res) => {
+  res.setHeader('Set-Cookie', auth.clearSessionCookieHeader());
+  res.json({ ok: true });
+});
 
 app.post('/api/:action', async (req, res, next) => {
   const actionName = req.params.action;
@@ -160,18 +168,13 @@ app.post('/api/:action', async (req, res, next) => {
   }
 });
 
-app.post('/api/signout', (req, res) => {
-  res.setHeader('Set-Cookie', auth.clearSessionCookieHeader());
-  res.json({ ok: true });
-});
-
 // Staff dashboard UI.
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// Error handler — ApiError messages are safe to show; anything else is a 500.
+// Error handler â€” ApiError messages are safe to show; anything else is a 500.
 app.use((err, req, res, next) => {
   void next;
   if (err instanceof ApiError) {
