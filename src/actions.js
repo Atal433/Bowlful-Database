@@ -19,6 +19,20 @@
  * - Owner-only: createstaff of an owner, role changes on owners,
  *   finishdatabasesetup, reseteverything.
  *
+ * Staff role rules (enforced server-side on EVERY action below, and
+ * mirrored in the dashboard nav in public/app.js — the nav only hides
+ * menu items, it is never the only protection):
+ * - kitchen: Orders, Kitchen, Menu only.
+ * - driver: Delivery, Orders only.
+ * - support: everything except Overview, Money, Staff & Roles, Reset.
+ *   Support CAN use Website Content, Promotions and Email.
+ * - admin: everything except owner-only items.
+ * - owner: everything.
+ * Note: listcustomers and listsubscriptions stay open to all staff
+ * because the Orders and Delivery screens need customer names to
+ * render; the Customers section itself stays hidden for kitchen and
+ * driver, and savecustomer is blocked for them.
+ *
  * One deliberate deviation, documented: the original seedmenu took no
  * actorId (artifact-platform gating did that job). On a public host an
  * unauthenticated seed would wipe the menu for anyone, so seedmenu here
@@ -285,6 +299,13 @@ function requireOwner(ctx) {
   return staff;
 }
 
+// ---------- staff role sets (used by every handler below) ----------
+const STAFF_ALL = ['owner', 'admin', 'support', 'kitchen', 'driver'];
+const STAFF_MANAGE = ['owner', 'admin', 'support'];
+const STAFF_ADMIN = ['owner', 'admin'];
+const STAFF_KITCHEN_OK = ['owner', 'admin', 'support', 'kitchen'];
+const STAFF_DRIVER_OK = ['owner', 'admin', 'support', 'driver'];
+
 // Customer-safe guard for the actions the public website calls as a
 // signed-in customer (createsubscription, saveorder, setselection,
 // savedelivery, savecustomer, updatesubscriptionstatus). Staff keep full
@@ -292,9 +313,9 @@ function requireOwner(ctx) {
 // records: the customerId passed in (or the customer who owns the loaded
 // order/subscription/delivery) must equal the signed-in customer's id.
 // Anyone else gets 401 (not signed in) or 403 (someone else's record).
-function requireStaffOrOwnCustomer(args, ctx, customerId) {
+function requireStaffOrOwnCustomer(args, ctx, customerId, staffRoles) {
   if (ctx.staff) {
-    requireStaff(ctx);
+    requireStaff(ctx, staffRoles);
     checkActorId(args, ctx);
     return;
   }
@@ -372,7 +393,7 @@ async function loadOwnSubscriptionAndOrder(args, ctx) {
   const orderId = reqInt(args, 'orderId', { min: 1 });
   const sub = await db.query('SELECT * FROM subscriptions WHERE id=$1', [subscriptionId]);
   if (!sub.rows[0]) fail('Subscription not found', 404);
-  requireStaffOrOwnCustomer(args, ctx, sub.rows[0].customer_id);
+  requireStaffOrOwnCustomer(args, ctx, sub.rows[0].customer_id, STAFF_MANAGE);
   const ord = await db.query('SELECT * FROM orders WHERE id=$1', [orderId]);
   if (!ord.rows[0]) fail('Order not found', 404);
   if (ord.rows[0].customer_id !== sub.rows[0].customer_id) {
@@ -468,7 +489,7 @@ const ACTIONS = {
   },
 
   async createstaff(args, ctx) {
-    const actor = requireStaff(ctx);
+    const actor = requireStaff(ctx, STAFF_ADMIN);
     checkActorId(args, ctx);
     const role = reqEnum(args, 'role', config.STAFF_ROLES);
     if (role === 'owner' && actor.role !== 'owner') {
@@ -490,7 +511,7 @@ const ACTIONS = {
   },
 
   async liststaff(args, ctx) {
-    const actor = requireStaff(ctx, ['owner', 'admin']);
+    const actor = requireStaff(ctx, STAFF_ADMIN);
     checkActorId(args, ctx);
     void actor;
     const res = await db.query('SELECT * FROM staff ORDER BY id');
@@ -498,7 +519,7 @@ const ACTIONS = {
   },
 
   async updatestaff(args, ctx) {
-    const actor = requireStaff(ctx, ['owner', 'admin']);
+    const actor = requireStaff(ctx, STAFF_ADMIN);
     checkActorId(args, ctx);
     const staffId = reqInt(args, 'staffId', { min: 1 });
     const target = await db.query('SELECT * FROM staff WHERE id=$1', [staffId]);
@@ -583,7 +604,7 @@ const ACTIONS = {
     // customers and password resets).
     const isSelfCustomer = !!ctx.customer && !!id && ctx.customer.id === id;
     if (ctx.staff) {
-      const actor = requireStaff(ctx);
+      const actor = requireStaff(ctx, STAFF_MANAGE);
       checkActorId(args, ctx);
       void actor;
     } else if (!isSelfCustomer) {
@@ -648,7 +669,7 @@ const ACTIONS = {
   },
 
   async listcustomers(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_ALL);
     checkActorId(args, ctx);
     const res = await db.query('SELECT * FROM customers ORDER BY id DESC');
     return { customers: res.rows.map(customerRow) };
@@ -713,7 +734,7 @@ const ACTIONS = {
     const orderId = Number(meta.orderId);
     const customerId = Number(meta.customerId);
     if (!orderId || !customerId) fail('That payment is not linked to a Bowlful order', 400);
-    requireStaffOrOwnCustomer(args, ctx, customerId);
+    requireStaffOrOwnCustomer(args, ctx, customerId, STAFF_MANAGE);
     const orderRes = await db.query('SELECT * FROM orders WHERE id=$1', [orderId]);
     if (!orderRes.rows[0]) fail('Order not found', 404);
     if (orderRes.rows[0].customer_id !== customerId) {
@@ -730,7 +751,7 @@ const ACTIONS = {
   async createsubscription(args, ctx) {
     const customerId = reqInt(args, 'customerId', { min: 1 });
     // A customer may only subscribe themself; staff may subscribe anyone.
-    requireStaffOrOwnCustomer(args, ctx, customerId);
+    requireStaffOrOwnCustomer(args, ctx, customerId, STAFF_MANAGE);
     const mealsPerWeek = reqInt(args, 'mealsPerWeek');
     const cycle = reqEnum(args, 'cycle', config.SUBSCRIPTION_CYCLES);
     const breakfastPerWeek = optInt(args, 'breakfastPerWeek', {
@@ -754,7 +775,7 @@ const ACTIONS = {
   },
 
   async listsubscriptions(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_ALL);
     checkActorId(args, ctx);
     const res = await db.query(
       `SELECT s.*, c.name AS customer_name FROM subscriptions s
@@ -767,7 +788,7 @@ const ACTIONS = {
     const subscriptionId = reqInt(args, 'subscriptionId', { min: 1 });
     const status = reqEnum(args, 'status', config.SUBSCRIPTION_STATUSES);
     if (ctx.staff) {
-      requireStaff(ctx);
+      requireStaff(ctx, STAFF_MANAGE);
       checkActorId(args, ctx);
     } else {
       // A customer may pause / cancel / resume only their own plan.
@@ -796,7 +817,7 @@ const ACTIONS = {
       // Updating an existing order: it must belong to the caller.
       const existing = await db.query('SELECT id, customer_id FROM orders WHERE id=$1', [id]);
       if (!existing.rows[0]) fail('Order not found', 404);
-      requireStaffOrOwnCustomer(args, ctx, existing.rows[0].customer_id);
+      requireStaffOrOwnCustomer(args, ctx, existing.rows[0].customer_id, STAFF_ALL);
       if (ctx.customer && customerId !== ctx.customer.id) {
         fail('You can only change your own account', 403);
       }
@@ -812,7 +833,7 @@ const ACTIONS = {
       );
       return { order: orderRow(row.rows[0]) };
     }
-    requireStaffOrOwnCustomer(args, ctx, customerId);
+    requireStaffOrOwnCustomer(args, ctx, customerId, STAFF_ALL);
     if (subscriptionId) {
       // A subscription attached to a new order must belong to the same customer.
       const sub = await db.query('SELECT id, customer_id FROM subscriptions WHERE id=$1', [subscriptionId]);
@@ -837,7 +858,7 @@ const ACTIONS = {
   },
 
   async listorders(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_ALL);
     checkActorId(args, ctx);
     const res = await db.query(
       `SELECT o.*, c.name AS customer_name FROM orders o
@@ -855,7 +876,7 @@ const ACTIONS = {
     const order = await db.query('SELECT id, customer_id FROM orders WHERE id=$1', [orderId]);
     if (!order.rows[0]) fail('Order not found', 404);
     // Meal picks belong to the order's customer only.
-    requireStaffOrOwnCustomer(args, ctx, order.rows[0].customer_id);
+    requireStaffOrOwnCustomer(args, ctx, order.rows[0].customer_id, STAFF_ALL);
     const dish = await db.query('SELECT id FROM menu_items WHERE id=$1', [menuItemId]);
     if (!dish.rows[0]) fail('Dish not found', 404);
     if (quantity === 0) {
@@ -884,7 +905,7 @@ const ACTIONS = {
   },
 
   async listselections(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_ALL);
     checkActorId(args, ctx);
     const orderId = reqInt(args, 'orderId', { min: 1 });
     const res = await db.query(
@@ -906,7 +927,7 @@ const ACTIONS = {
   },
 
   async getproduction(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_KITCHEN_OK);
     checkActorId(args, ctx);
     const res = await db.query(
       `SELECT s.batch, m.id AS menu_item_id, m.name, SUM(s.quantity)::int AS quantity
@@ -927,7 +948,7 @@ const ACTIONS = {
   async savedelivery(args, ctx) {
     const customerId = reqInt(args, 'customerId', { min: 1 });
     // A customer may only create deliveries for themself.
-    requireStaffOrOwnCustomer(args, ctx, customerId);
+    requireStaffOrOwnCustomer(args, ctx, customerId, STAFF_DRIVER_OK);
     const deliveryDate = reqStr(args, 'deliveryDate', { max: 10, min: 4 });
     const batch = reqEnum(args, 'batch', config.ORDER_BATCHES);
     const address = optStr(args, 'address', { max: 200 });
@@ -977,7 +998,7 @@ const ACTIONS = {
   },
 
   async listdeliveries(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_DRIVER_OK);
     checkActorId(args, ctx);
     const res = await db.query(
       `SELECT d.*, c.name AS customer_name FROM deliveries d
@@ -996,7 +1017,7 @@ const ACTIONS = {
 
   // ----- payments & overview -----
   async savepayment(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_ADMIN);
     checkActorId(args, ctx);
     const customerId = reqInt(args, 'customerId', { min: 1 });
     const amountCents = reqInt(args, 'amountCents', { min: 1, max: 100000000 });
@@ -1026,7 +1047,7 @@ const ACTIONS = {
   },
 
   async listpayments(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_ADMIN);
     checkActorId(args, ctx);
     const res = await db.query(
       `SELECT p.*, c.name AS customer_name FROM payments p
@@ -1036,7 +1057,7 @@ const ACTIONS = {
   },
 
   async getoverview(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_ADMIN);
     checkActorId(args, ctx);
     const [customers, subs, orders, deliveries, money] = await Promise.all([
       db.query('SELECT COUNT(*)::int AS n FROM customers'),
@@ -1060,6 +1081,7 @@ const ACTIONS = {
       if (ctx.customer.id !== customerId) fail('You can only see your own account', 403);
     } else if (ctx.staff) {
       // Staff (e.g. support) may view a customer portal.
+      requireStaff(ctx, STAFF_MANAGE);
     } else {
       fail('Please sign in first', 401);
     }
@@ -1100,14 +1122,14 @@ const ACTIONS = {
   },
 
   async seedmenu(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_KITCHEN_OK);
     checkActorId(args, ctx);
     const menuItems = await seed.seedMenu();
     return { menuItems };
   },
 
   async seedcontentblocks(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const { added, total } = await seed.seedContentBlocks();
     await seed.seedAutomations();
@@ -1116,14 +1138,14 @@ const ACTIONS = {
 
   // ----- menu -----
   async listmenuitems(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_KITCHEN_OK);
     checkActorId(args, ctx);
     const res = await db.query('SELECT * FROM menu_items ORDER BY kind, week_number NULLS LAST, name');
     return { menuItems: res.rows.map((r) => menuItemRow(r, true)) };
   },
 
   async savemenuitem(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_KITCHEN_OK);
     checkActorId(args, ctx);
     const name = reqStr(args, 'name', { max: 120, min: 1 });
     const kind = reqEnum(args, 'kind', config.DISH_KINDS);
@@ -1191,14 +1213,14 @@ const ACTIONS = {
 
   // ----- website content blocks -----
   async listcontentblocks(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const res = await db.query('SELECT * FROM content_blocks ORDER BY sort_order, id');
     return { contentBlocks: res.rows.map(contentBlockRow) };
   },
 
   async savecontentblock(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const blockKey = reqStr(args, 'blockKey', { max: 60, min: 1 });
     const title = reqStr(args, 'title', { max: 120, min: 1 });
@@ -1231,14 +1253,14 @@ const ACTIONS = {
 
   // ----- promotions -----
   async listpromotions(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const res = await db.query('SELECT * FROM promotions ORDER BY id DESC');
     return { promotions: res.rows.map(promotionRow) };
   },
 
   async savepromotion(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const name = reqStr(args, 'name', { max: 120, min: 1 });
     const code = optStr(args, 'code', { max: 40 });
@@ -1267,7 +1289,7 @@ const ACTIONS = {
   },
 
   async setpromotionactive(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const promotionId = reqInt(args, 'promotionId', { min: 1 });
     const isActive = args.isActive === true || args.isActive === 'true';
@@ -1282,7 +1304,7 @@ const ACTIONS = {
 
   // ----- email centre (queued only — nothing ever sends from this app) -----
   async getemailcenter(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const [autos, campaigns, outbox] = await Promise.all([
       db.query('SELECT * FROM email_automations ORDER BY id'),
@@ -1322,7 +1344,7 @@ const ACTIONS = {
   },
 
   async queuecampaign(args, ctx) {
-    requireStaff(ctx);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const subject = reqStr(args, 'subject', { max: 200, min: 1 });
     const audience = reqEnum(args, 'audience', config.EMAIL_AUDIENCES);
@@ -1369,7 +1391,7 @@ const ACTIONS = {
   },
 
   async saveautomation(args, ctx) {
-    requireStaff(ctx, ['owner', 'admin']);
+    requireStaff(ctx, STAFF_MANAGE);
     checkActorId(args, ctx);
     const id = reqInt(args, 'id', { min: 1 });
     const subjectTemplate = reqStr(args, 'subjectTemplate', { max: 200, min: 1 });
