@@ -103,7 +103,7 @@ module.exports = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
-  // Stripe (test mode first). Keys live in the host environment only — never
+  // Stripe (live). Keys live in the host environment only — never
   // in code, chat or email.
   STRIPE_SECRET_KEY: env('STRIPE_SECRET_KEY', ''),
   STRIPE_WEBHOOK_SECRET: env('STRIPE_WEBHOOK_SECRET', ''),
