@@ -1,0 +1,85 @@
+# Automatic renewal billing — charges saved cards for the next period.
+#
+# Runs EVERY DAY at 08:30 UTC. GitHub cron is in UTC and does not shift
+# for daylight saving, so that is 00:30 Pacific in winter (PST) and
+# 01:30 Pacific in summer (PDT) — always the same Pacific calendar day,
+# just after midnight.
+#
+# Why daily, just after midnight Pacific:
+# - WEEKLY plans charge every Friday for the next week. The run in the
+#   first half hour of Saturday Pacific is the Friday charge — it is
+#   deliberately AFTER the Friday 11:59 PM meal-pick deadline, so
+#   nobody gets charged and then pauses before the deadline.
+# - MONTHLY (4-week) plans charge on their own charge date (same day
+#   of the month minus one: paid Dec 11 -> charged Jan 10), which can
+#   be any weekday, so the job has to look every day.
+# The backend endpoint decides who is actually due; most days it
+# charges nobody. It can never double-charge: one billing row per
+# subscription per period, plus a Stripe idempotency key.
+#
+# Manual runs (Actions tab -> Run workflow) default to DRY RUN: they
+# only report who would be charged and how much. Turn dry_run off to
+# really charge, and optionally set only_subscription_id to charge
+# just one subscription (the one-real-test-charge path).
+#
+# Needs the same repo secret as the Friday reminder: FRIDAY_CRON_SECRET
+# (already set up — same value as the Render env var). No new secret.
+name: Automatic renewal billing
+
+on:
+  schedule:
+    - cron: '30 8 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run only (report, charge nobody)'
+        type: boolean
+        default: true
+      only_subscription_id:
+        description: 'Only charge this subscription id (blank = everyone due)'
+        type: string
+        default: ''
+
+jobs:
+  auto-billing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call the auto-billing endpoint
+        env:
+          CRON_SECRET: ${{ secrets.FRIDAY_CRON_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          ONLY_SUBSCRIPTION_ID: ${{ inputs.only_subscription_id }}
+        run: |
+          # Scheduled runs really charge. Manual runs obey the
+          # dry_run checkbox (default: dry run, charge nobody).
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            DRY_RUN=false
+            ONLY_ID=""
+          else
+            DRY_RUN="$DRY_RUN_INPUT"
+            ONLY_ID="$ONLY_SUBSCRIPTION_ID"
+          fi
+          if [ -n "$ONLY_ID" ]; then
+            BODY="{\"dryRun\": $DRY_RUN, \"onlySubscriptionId\": $ONLY_ID}"
+          else
+            BODY="{\"dryRun\": $DRY_RUN}"
+          fi
+          echo "Calling the Bowlful backend (Render free plan may take a minute to wake up)..."
+          echo "Request body: $BODY"
+          http_code=$(curl -s -o /tmp/auto-billing-response.json -w '%{http_code}' \
+            -X POST https://bowlful-database.onrender.com/api/auto-billing \
+            -H 'Content-Type: application/json' \
+            -H "x-cron-secret: $CRON_SECRET" \
+            -d "$BODY" \
+            --max-time 300)
+          echo "HTTP status: $http_code"
+          cat /tmp/auto-billing-response.json
+          echo ""
+          if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+            echo "Auto-billing finished."
+            exit 0
+          else
+            echo "Auto-billing FAILED (HTTP $http_code)."
+            exit 1
+          fi
