@@ -47,6 +47,7 @@ const seed = require('./seed');
 const { getStripe } = require('./stripe');
 const verify = require('./verify');
 const emails = require('./emails');
+const billing = require('./billing');
 
 class ApiError extends Error {
   constructor(message, status = 400) {
@@ -444,7 +445,24 @@ async function loadOwnSubscriptionAndOrder(args, ctx) {
 // WHERE was_first_order (see migration-card-fingerprint.sql) stops two
 // simultaneous first orders on the same card from both being recorded as
 // first orders; the second one is stored as a regular payment instead.
-async function recordStripePayment({ paymentIntentId, orderId, customerId, amountCents, cardFingerprint }) {
+async function recordStripePayment({
+  paymentIntentId,
+  orderId,
+  customerId,
+  amountCents,
+  cardFingerprint,
+  stripeCustomerId,
+  stripePaymentMethodId,
+}) {
+  // Saved card for automatic renewals: remember which Stripe Customer
+  // and PaymentMethod this payment used, so src/billing.js can charge
+  // the same card off-session next period. Ids only — never card data.
+  if (stripeCustomerId) {
+    await db.query(
+      'UPDATE customers SET stripe_customer_id = $1 WHERE id = $2',
+      [stripeCustomerId, customerId]
+    );
+  }
   const existing = await db.query(
     'SELECT * FROM payments WHERE stripe_payment_intent_id=$1',
     [paymentIntentId]
@@ -465,10 +483,17 @@ async function recordStripePayment({ paymentIntentId, orderId, customerId, amoun
        JOIN customers c ON c.id = o.customer_id WHERE o.id=$1`,
       [orderId]
     );
+    // Fill in the saved card if the first recorder did not know it.
+    if (stripePaymentMethodId && ord.rows[0] && ord.rows[0].subscription_id) {
+      await db.query(
+        'UPDATE subscriptions SET stripe_payment_method_id = $1 WHERE id = $2',
+        [stripePaymentMethodId, ord.rows[0].subscription_id]
+      );
+    }
     return { payment: paymentRow(row), order: ord.rows[0] ? orderRow(ord.rows[0]) : null };
   }
   const orderRes = await db.query(
-    `SELECT o.order_ref, o.subscription_id FROM orders o WHERE o.id=$1`,
+    `SELECT o.order_ref, o.subscription_id, o.week_start_date FROM orders o WHERE o.id=$1`,
     [orderId]
   );
   const ref = orderRes.rows[0] ? orderRes.rows[0].order_ref : '';
@@ -490,7 +515,7 @@ async function recordStripePayment({ paymentIntentId, orderId, customerId, amoun
         !(await hasFirstOrderByCard(cardFingerprint));
     }
   }
-  const paidDate = new Date().toISOString().slice(0, 10);
+  const paidDate = billing.pacificToday();
   const insertPayment = (first) =>
     db.query(
       `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id, card_fingerprint, was_first_order)
@@ -521,6 +546,40 @@ async function recordStripePayment({ paymentIntentId, orderId, customerId, amoun
     }
   }
   await db.query(`UPDATE orders SET status='confirmed' WHERE id=$1`, [orderId]);
+  // Automatic renewals: save the card on the subscription and work out
+  // the next charge. Weekly plans charge every Friday for the next
+  // week; monthly (4-week) plans charge the same day next month minus
+  // one day (paid Dec 11 -> Jan 10). Only set this when it is not set
+  // yet or would move forward — a late webhook must never rewind it.
+  if (subscriptionId && orderRes.rows[0]) {
+    if (stripePaymentMethodId) {
+      await db.query(
+        'UPDATE subscriptions SET stripe_payment_method_id = $1 WHERE id = $2',
+        [stripePaymentMethodId, subscriptionId]
+      );
+    }
+    const subFull = await db.query('SELECT * FROM subscriptions WHERE id=$1', [subscriptionId]);
+    if (subFull.rows[0]) {
+      const sub = subFull.rows[0];
+      const paymentDatePacific = billing.pacificToday();
+      const anchorDay = sub.billing_anchor_day || Number(paymentDatePacific.slice(8, 10));
+      const next = billing.nextBillingAfterPaidPeriod({
+        cycle: sub.cycle,
+        paidPeriodMonday: orderRes.rows[0].week_start_date,
+        paymentDatePacific,
+        anchorDay,
+      });
+      if (!sub.next_billing_date || next.nextBillingDate > sub.next_billing_date) {
+        await db.query(
+          `UPDATE subscriptions
+              SET next_billing_date = $1, next_period_start = $2,
+                  billing_anchor_day = COALESCE(billing_anchor_day, $3)
+            WHERE id = $4`,
+          [next.nextBillingDate, next.nextPeriodStart, anchorDay, subscriptionId]
+        );
+      }
+    }
+  }
   const row = await withCustomerName('payments', res.rows[0].id);
   const ord = await db.query(
     `SELECT o.*, c.name AS customer_name FROM orders o
@@ -836,11 +895,41 @@ const ACTIONS = {
       fail('We could not read your card. Please check the card and try again.', 400);
     }
     const total = await computeOrderTotalCents(subscription, cardFingerprint);
+    // Automatic renewals need the card SAVED on a Stripe Customer.
+    // Before this, checkout never created one, so there was no saved
+    // card to charge next week. Create (or reuse) the Stripe Customer
+    // now, and setup_future_usage tells Stripe to keep the card the
+    // website confirms with, for off-session renewal charges.
+    let stripeCustomerId = null;
+    try {
+      const custRes = await db.query(
+        'SELECT name, email, stripe_customer_id FROM customers WHERE id=$1',
+        [order.customer_id]
+      );
+      const cust = custRes.rows[0] || {};
+      stripeCustomerId = cust.stripe_customer_id || null;
+      if (!stripeCustomerId) {
+        const stripeCustomer = await stripe.customers.create({
+          email: cust.email || undefined,
+          name: cust.name || undefined,
+          metadata: { customerId: String(order.customer_id) },
+        });
+        stripeCustomerId = stripeCustomer.id;
+        await db.query('UPDATE customers SET stripe_customer_id = $1 WHERE id = $2', [
+          stripeCustomerId,
+          order.customer_id,
+        ]);
+      }
+    } catch (err) {
+      throw stripeErrorToApiError(err);
+    }
     let intent;
     try {
       intent = await stripe.paymentIntents.create({
         amount: total.amountCents,
         currency: 'cad',
+        customer: stripeCustomerId,
+        setup_future_usage: 'off_session',
         description: `Bowlful order #${order.order_ref || order.id}`,
         metadata: {
           orderId: String(order.id),
@@ -904,6 +993,10 @@ const ACTIONS = {
       customerId,
       amountCents: intent.amount,
       cardFingerprint,
+      stripeCustomerId:
+        typeof intent.customer === 'string' ? intent.customer : null,
+      stripePaymentMethodId:
+        typeof intent.payment_method === 'string' ? intent.payment_method : null,
     });
     return { payment: recorded.payment, order: recorded.order };
   },
@@ -1585,6 +1678,7 @@ const ACTIONS = {
     // One TRUNCATE per table (a single multi-table TRUNCATE is valid
     // Postgres, but per-table keeps the local test emulator happy too).
     const tables = [
+      'billing_charges',
       'email_verification_codes',
       'verified_emails',
       'email_send_log',
