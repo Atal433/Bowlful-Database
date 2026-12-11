@@ -27,6 +27,7 @@ const auth = require('./src/auth');
 const { ACTIONS, PUBLIC_ACTIONS, ApiError, recordStripePayment } = require('./src/actions');
 const { getStripe } = require('./src/stripe');
 const { sendFridayReminder } = require('./src/emails');
+const { runAutoBilling } = require('./src/billing');
 
 const app = express();
 app.disable('x-powered-by');
@@ -97,6 +98,12 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
           customerId,
           amountCents: intent.amount,
           cardFingerprint,
+          stripeCustomerId:
+            typeof intent.customer === 'string' ? intent.customer : null,
+          stripePaymentMethodId:
+            typeof intent.payment_method === 'string'
+              ? intent.payment_method
+              : null,
         });
       }
     }
@@ -186,6 +193,43 @@ app.post('/api/friday-reminder', async (req, res) => {
     // eslint-disable-next-line no-console
     console.error('Friday reminder failed:', e.message);
     return res.status(500).json({ ok: false, error: 'Friday reminder failed. Please try again.' });
+  }
+});
+
+// Automatic renewal billing — called by GitHub Actions every day at
+// 00:30 Pacific (see .github/workflows/auto-billing.yml). Weekly plans
+// are charged for the next week just after the Friday 11:59 PM Pacific
+// meal-pick deadline (early Saturday); monthly (4-week) plans are
+// charged on their charge date (same day of the month minus one).
+// Protected by the SAME secret as the Friday reminder
+// (FRIDAY_CRON_SECRET in Render + GitHub repo secret) so there is no
+// new secret to set up. Body: { dryRun: true } reports who would be
+// charged without charging anyone; { onlySubscriptionId: 123 }
+// charges just that one subscription (manual test). The response
+// carries ids and amounts only — never names or emails — because
+// GitHub Actions logs on a public repo are public. Never log the
+// secret. Registered before /api/:action so the catch-all does not
+// swallow it.
+app.post('/api/auto-billing', async (req, res) => {
+  const secret = config.FRIDAY_CRON_SECRET;
+  if (!secret) {
+    return res.status(503).json({ ok: false, error: 'Auto-billing is not set up yet (missing FRIDAY_CRON_SECRET)' });
+  }
+  const given = req.headers['x-cron-secret'] || (req.body && req.body.cronSecret) || '';
+  if (given !== secret) {
+    return res.status(401).json({ ok: false, error: 'Wrong or missing billing secret' });
+  }
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const summary = await runAutoBilling({
+      dryRun: body.dryRun === true || body.dry_run === true,
+      onlySubscriptionId: body.onlySubscriptionId || body.only_subscription_id || null,
+    });
+    return res.json(summary);
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Auto-billing failed:', e.message);
+    return res.status(500).json({ ok: false, error: 'Auto-billing failed. Please try again.' });
   }
 });
 
