@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS customers (
   notes TEXT NOT NULL DEFAULT '',
   password_hash TEXT,
   email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  stripe_customer_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -85,8 +86,33 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   notes TEXT NOT NULL DEFAULT '',
   weekly_cents INTEGER NOT NULL DEFAULT 0,
   four_week_cents INTEGER NOT NULL DEFAULT 0,
+  stripe_payment_method_id TEXT,
+  next_billing_date TEXT,
+  next_period_start TEXT,
+  billing_anchor_day INTEGER,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Automatic renewal billing log (see src/billing.js). One row per
+-- subscription per billing period. The UNIQUE key is the no-double-
+-- charge guard: a period can only ever be claimed once, so running
+-- the billing job twice can never charge anyone twice.
+CREATE TABLE IF NOT EXISTS billing_charges (
+  id SERIAL PRIMARY KEY,
+  subscription_id INTEGER NOT NULL REFERENCES subscriptions(id),
+  customer_id INTEGER NOT NULL REFERENCES customers(id),
+  period_start TEXT NOT NULL,
+  charge_date TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  stripe_payment_intent_id TEXT,
+  order_id INTEGER REFERENCES orders(id),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_charges_dedupe
+  ON billing_charges (subscription_id, period_start);
 CREATE TABLE IF NOT EXISTS menu_items (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
@@ -308,6 +334,41 @@ async function initSchema() {
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error('Email log migration skipped (non-fatal):', e.message);
+    }
+  }
+  // Automatic renewal billing columns/table for databases created
+  // before they existed (same pattern as above). The Neon SQL file
+  // in the auto-billing folder does the same thing by hand; running
+  // both is safe.
+  const billingMigrations = [
+    'ALTER TABLE customers ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT',
+    'ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS stripe_payment_method_id TEXT',
+    'ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS next_billing_date TEXT',
+    'ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS next_period_start TEXT',
+    'ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS billing_anchor_day INTEGER',
+    `CREATE TABLE IF NOT EXISTS billing_charges (
+      id SERIAL PRIMARY KEY,
+      subscription_id INTEGER NOT NULL REFERENCES subscriptions(id),
+      customer_id INTEGER NOT NULL REFERENCES customers(id),
+      period_start TEXT NOT NULL,
+      charge_date TEXT NOT NULL DEFAULT '',
+      amount_cents INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending',
+      stripe_payment_intent_id TEXT,
+      order_id INTEGER REFERENCES orders(id),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      error TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`,
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_charges_dedupe ON billing_charges (subscription_id, period_start)',
+  ];
+  for (const sql of billingMigrations) {
+    try {
+      await query(sql);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('Billing migration skipped (non-fatal):', e.message);
     }
   }
 }
