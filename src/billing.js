@@ -14,7 +14,11 @@
  *   Friday charge runs at 00:30 Pacific early Saturday, right after
  *   the Friday 11:59 PM meal-pick deadline, so nobody is charged and
  *   then pauses before the deadline. (The charge therefore lands in
- *   the first half hour of Saturday Pacific — see README.)
+ *   the first half hour of Saturday Pacific — see README.) This is
+ *   implemented by making a weekly charge due only when its Friday
+ *   charge date is strictly BEFORE today (timing fix 2026-12-11;
+ *   before that, a plain <= fired on Friday's own 00:30 run, about
+ *   23.5 hours before the deadline).
  * - MONTHLY (4-week) plans: charged on the same day of the month
  *   minus one day. Paid December 11 -> next charge January 10, then
  *   February 10, March 10, and so on (the anchor is the day of the
@@ -337,6 +341,28 @@ async function advanceNextBilling(subscription, periodStart, chargeDate, anchorD
   return next;
 }
 
+// Is a renewal charge due on today's run? `today` and `chargeDate`
+// are Pacific calendar dates (YYYY-MM-DD), so plain string comparison
+// is exact and DST-proof (the daily run is 00:30 Pacific in winter,
+// 01:30 in summer — same Pacific calendar day either way).
+// - MONTHLY (4-week): due on the charge date's own run (paid Dec 11
+//   -> charged on the Jan 10 run). Unchanged.
+// - WEEKLY: the charge date is a Friday, but the money must not move
+//   until that Friday is fully over — midnight at the end of Friday,
+//   after the 11:59 PM meal-pick deadline (Atal, 2026-12-11). So a
+//   weekly charge is due only when its charge date is strictly
+//   BEFORE today: Friday's 00:30 run skips it, Saturday's 00:30 run
+//   charges it. If Saturday's run is missed, Sunday's (or any later)
+//   run still charges it, and a declined charge stays due for its
+//   retry on later runs.
+// - A manual single-subscription run may charge early on purpose
+//   (that is how Atal tests one real charge) — the scheduled run
+//   never does.
+function isChargeDue({ cycle, chargeDate, today, onlySubscriptionId }) {
+  if (onlySubscriptionId) return true;
+  return cycle === '4weeks' ? chargeDate <= today : chargeDate < today;
+}
+
 // ------------------------------------------------------------------ run
 async function runAutoBilling(options) {
   const opts = options || {};
@@ -391,10 +417,15 @@ async function runAutoBilling(options) {
       continue;
     }
     const { nextPeriodStart: periodStart, nextBillingDate: chargeDate } = next;
-    // Due when the charge date has arrived. A single-subscription
-    // manual run may charge early (that is how Atal tests one real
-    // charge on purpose) — the scheduled run never does.
-    const isDue = chargeDate <= today || !!onlySubscriptionId;
+    // Due check — see isChargeDue above. Weekly charges wait until
+    // their Friday is fully over (Saturday's run); monthly charges
+    // fire on their charge date's run.
+    const isDue = isChargeDue({
+      cycle: sub.cycle,
+      chargeDate,
+      today,
+      onlySubscriptionId,
+    });
     if (!isDue) {
       summary.notDue += 1;
       continue;
@@ -642,6 +673,7 @@ async function runAutoBilling(options) {
 
 module.exports = {
   runAutoBilling,
+  isChargeDue,
   pacificToday,
   nextMonthlyChargeDate,
   nextBillingAfterPaidPeriod,
