@@ -65,21 +65,28 @@ jobs:
           else
             BODY="{\"dryRun\": $DRY_RUN}"
           fi
-          echo "Calling the Bowlful backend (Render free plan may take a minute to wake up)..."
+          echo "Waking the Bowlful backend first (Render free plan sleeps)..."
+          curl -s -o /dev/null -w 'Wake-up ping HTTP %{http_code}\n' https://bowlful-database.onrender.com/health --max-time 120 || true
           echo "Request body: $BODY"
-          http_code=$(curl -s -o /tmp/auto-billing-response.json -w '%{http_code}' \
-            -X POST https://bowlful-database.onrender.com/api/auto-billing \
-            -H 'Content-Type: application/json' \
-            -H "x-cron-secret: $CRON_SECRET" \
-            -d "$BODY" \
-            --max-time 300)
-          echo "HTTP status: $http_code"
-          cat /tmp/auto-billing-response.json
-          echo ""
-          if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
-            echo "Auto-billing finished."
-            exit 0
-          else
-            echo "Auto-billing FAILED (HTTP $http_code)."
-            exit 1
-          fi
+          for attempt in 1 2 3; do
+            echo "Attempt $attempt of 3..."
+            http_code=$(curl -s -o /tmp/auto-billing-response.json -w '%{http_code}' \
+              -X POST https://bowlful-database.onrender.com/api/auto-billing \
+              -H 'Content-Type: application/json' \
+              -H "x-cron-secret: $CRON_SECRET" \
+              -d "$BODY" \
+              --max-time 300)
+            echo "HTTP status: $http_code"
+            cat /tmp/auto-billing-response.json
+            echo ""
+            if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+              echo "Auto-billing finished."
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Backend not ready yet, waiting 30 seconds before retrying..."
+              sleep 30
+            fi
+          done
+          echo "Auto-billing FAILED after 3 attempts (last HTTP $http_code)."
+          exit 1
