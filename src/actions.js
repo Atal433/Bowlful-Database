@@ -48,6 +48,7 @@ const { getStripe } = require('./stripe');
 const verify = require('./verify');
 const emails = require('./emails');
 const billing = require('./billing');
+const { calculateTax, TaxError } = require('./tax');
 
 class ApiError extends Error {
   constructor(message, status = 400) {
@@ -214,6 +215,9 @@ function paymentRow(r) {
     notes: r.notes || '',
     cardFingerprint: r.card_fingerprint || '',
     wasFirstOrder: !!r.was_first_order,
+    subtotalCents: r.subtotal_cents == null ? null : r.subtotal_cents,
+    taxCents: r.tax_cents == null ? null : r.tax_cents,
+    taxCalculationId: r.tax_calculation_id || '',
     createdAt: r.created_at,
   };
 }
@@ -453,6 +457,9 @@ async function recordStripePayment({
   cardFingerprint,
   stripeCustomerId,
   stripePaymentMethodId,
+  subtotalCents,
+  taxCents,
+  taxCalculationId,
 }) {
   // Saved card for automatic renewals: remember which Stripe Customer
   // and PaymentMethod this payment used, so src/billing.js can charge
@@ -518,8 +525,8 @@ async function recordStripePayment({
   const paidDate = billing.pacificToday();
   const insertPayment = (first) =>
     db.query(
-      `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id, card_fingerprint, was_first_order)
-       VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,$8) RETURNING *`,
+      `INSERT INTO payments (customer_id, amount_cents, method, status, paid_date, notes, stripe_payment_intent_id, order_id, card_fingerprint, was_first_order, subtotal_cents, tax_cents, tax_calculation_id)
+       VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
       [
         customerId,
         amountCents,
@@ -529,6 +536,9 @@ async function recordStripePayment({
         orderId,
         cardFingerprint || null,
         first,
+        subtotalCents == null ? null : subtotalCents,
+        taxCents == null ? null : taxCents,
+        taxCalculationId || null,
       ]
     );
   let res;
@@ -903,7 +913,7 @@ const ACTIONS = {
     let stripeCustomerId = null;
     try {
       const custRes = await db.query(
-        'SELECT name, email, stripe_customer_id FROM customers WHERE id=$1',
+        'SELECT name, email, address, city, postal_code, stripe_customer_id FROM customers WHERE id=$1',
         [order.customer_id]
       );
       const cust = custRes.rows[0] || {};
@@ -923,18 +933,52 @@ const ACTIONS = {
     } catch (err) {
       throw stripeErrorToApiError(err);
     }
+    // GST via Stripe Tax (2026-12-31). Calculate first, fail closed:
+    // if Stripe Tax errors or returns zero GST for BC, no payment
+    // intent is created and nothing is charged without GST.
+    const custForTax = await db.query(
+      'SELECT address, city, postal_code FROM customers WHERE id=$1',
+      [order.customer_id]
+    );
+    const taxCust = custForTax.rows[0] || {};
+    let tax;
+    try {
+      tax = await calculateTax(stripe, {
+        lineItems: [
+          { reference: 'plan', amountCents: total.planCents },
+          { reference: 'breakfast', amountCents: total.breakfastCents },
+          { reference: 'delivery', amountCents: total.deliveryCents },
+        ],
+        address: {
+          line1: taxCust.address || '',
+          city: taxCust.city || '',
+          postalCode: taxCust.postal_code || '',
+        },
+      });
+    } catch (err) {
+      if (err instanceof TaxError) {
+        fail('We could not calculate GST for this order, so nothing was charged. Please try again, or email hello@bowlful.ca.', 502);
+      }
+      throw err;
+    }
     let intent;
     try {
       intent = await stripe.paymentIntents.create({
-        amount: total.amountCents,
+        amount: tax.totalCents,
         currency: 'cad',
         customer: stripeCustomerId,
         setup_future_usage: 'off_session',
+        // Linking the calculation makes Stripe record the tax
+        // transaction automatically when this payment succeeds.
+        hooks: { inputs: { tax: { calculation: tax.calculationId } } },
         description: `Bowlful order #${order.order_ref || order.id}`,
         metadata: {
           orderId: String(order.id),
           subscriptionId: String(subscription.id),
           customerId: String(order.customer_id),
+          subtotalCents: String(tax.subtotalCents),
+          taxCents: String(tax.taxCents),
+          taxCalculationId: tax.calculationId,
         },
       });
     } catch (err) {
@@ -943,7 +987,9 @@ const ACTIONS = {
     return {
       clientSecret: intent.client_secret,
       paymentIntentId: intent.id,
-      amountCents: total.amountCents,
+      amountCents: tax.totalCents,
+      subtotalCents: tax.subtotalCents,
+      taxCents: tax.taxCents,
       firstOrder: total.firstOrder,
       currency: 'cad',
     };
@@ -992,6 +1038,9 @@ const ACTIONS = {
       orderId,
       customerId,
       amountCents: intent.amount,
+      subtotalCents: meta.subtotalCents ? Number(meta.subtotalCents) : null,
+      taxCents: meta.taxCents ? Number(meta.taxCents) : null,
+      taxCalculationId: meta.taxCalculationId || null,
       cardFingerprint,
       stripeCustomerId:
         typeof intent.customer === 'string' ? intent.customer : null,
@@ -999,6 +1048,62 @@ const ACTIONS = {
         typeof intent.payment_method === 'string' ? intent.payment_method : null,
     });
     return { payment: recorded.payment, order: recorded.order };
+  },
+  // GST quote for the website order summary, BEFORE the card step, so
+  // the summary shows the exact Stripe Tax amount that will be charged
+  // (not a hard-coded guess). Creates a Tax Calculation only — no
+  // charge, no tax transaction recorded. firstOrder is the site's
+  // best knowledge at summary time; the card-fingerprint gate at
+  // createpaymentintent is still the final word on the deal.
+  async gettaxquote(args, ctx) {
+    if (!ctx.customer && !ctx.staff) fail('Please sign in first', 401);
+    const mealsPerWeek = reqInt(args, 'mealsPerWeek');
+    const cycle = reqEnum(args, 'cycle', config.SUBSCRIPTION_CYCLES);
+    const breakfastPerWeek = optInt(args, 'breakfastPerWeek', {
+      min: 0,
+      max: config.BREAKFAST_MAX_PER_WEEK,
+      def: 0,
+    });
+    const firstOrder = optBool(args, 'firstOrder', false) && mealsPerWeek === 5;
+    const postalCode = optStr(args, 'postalCode', { max: 10 });
+    const city = optStr(args, 'city', { max: 80 });
+    const plan = config.planFor(mealsPerWeek, cycle);
+    if (!plan) fail('mealsPerWeek must be 5, 10, 15 or 20', 400);
+    const stripe = getStripe();
+    if (!stripe) fail('Card payments are not set up yet.', 503);
+    const weeks = cycle === '4weeks' ? 4 : 1;
+    const planCents = firstOrder
+      ? (cycle === '4weeks'
+          ? config.FIRST_ORDER_FOUR_WEEK_CENTS
+          : config.FIRST_ORDER_WEEKLY_CENTS)
+      : plan.priceCents;
+    const breakfastCents = breakfastPerWeek * config.BREAKFAST_CENTS_EACH * weeks;
+    const deliveryCents = config.DELIVERY_FEE_CENTS * 2 * weeks;
+    let tax;
+    try {
+      tax = await calculateTax(stripe, {
+        lineItems: [
+          { reference: 'plan', amountCents: planCents },
+          { reference: 'breakfast', amountCents: breakfastCents },
+          { reference: 'delivery', amountCents: deliveryCents },
+        ],
+        address: { city, postalCode },
+      });
+    } catch (err) {
+      if (err instanceof TaxError) {
+        fail('We could not calculate GST for this order. Please try again, or email hello@bowlful.ca.', 502);
+      }
+      throw err;
+    }
+    return {
+      subtotalCents: tax.subtotalCents,
+      taxCents: tax.taxCents,
+      totalCents: tax.totalCents,
+      planCents,
+      breakfastCents,
+      deliveryCents,
+      currency: 'cad',
+    };
   },
   async createsubscription(args, ctx) {
     const customerId = reqInt(args, 'customerId', { min: 1 });
@@ -1318,12 +1423,21 @@ const ACTIONS = {
       db.query("SELECT COUNT(*)::int AS n FROM deliveries WHERE status IN ('scheduled','out')"),
       db.query("SELECT COALESCE(SUM(amount_cents),0)::int AS n FROM payments WHERE status='received'"),
     ]);
+    // GST collected (for Vishav's remittance): all-time + this Pacific
+    // calendar month. Only received payments with recorded tax count.
+    const monthStart = billing.pacificToday().slice(0, 8) + '01';
+    const [gstAll, gstMonth] = await Promise.all([
+      db.query("SELECT COALESCE(SUM(tax_cents),0)::int AS n FROM payments WHERE status='received' AND tax_cents IS NOT NULL"),
+      db.query("SELECT COALESCE(SUM(tax_cents),0)::int AS n FROM payments WHERE status='received' AND tax_cents IS NOT NULL AND paid_date >= $1", [monthStart]),
+    ]);
     return {
       customers: customers.rows[0].n,
       activeSubscriptions: subs.rows[0].n,
       orders: orders.rows[0].n,
       upcomingDeliveries: deliveries.rows[0].n,
       moneyReceivedCents: money.rows[0].n,
+      gstCollectedCents: gstAll.rows[0].n,
+      gstCollectedThisMonthCents: gstMonth.rows[0].n,
     };
   },
 
