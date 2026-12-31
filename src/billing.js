@@ -61,6 +61,7 @@
 const config = require('./config');
 const db = require('./db');
 const { getStripe } = require('./stripe');
+const { calculateTax, TaxError } = require('./tax');
 
 // ---------------------------------------------------------------- dates
 // All billing dates are Pacific calendar dates (YYYY-MM-DD), because
@@ -265,7 +266,7 @@ async function ensureDeliveries(subscription, customer, order, periodStart) {
   }
 }
 
-async function recordRenewalSuccess({ subscription, customer, periodStart, amountCents, intent }) {
+async function recordRenewalSuccess({ subscription, customer, periodStart, amountCents, intent, tax }) {
   const order = await findOrCreateRenewalOrder(subscription, periodStart);
   let cardFingerprint = null;
   const charge =
@@ -281,8 +282,9 @@ async function recordRenewalSuccess({ subscription, customer, periodStart, amoun
     await db.query(
       `INSERT INTO payments
          (customer_id, amount_cents, method, status, paid_date, notes,
-          stripe_payment_intent_id, order_id, card_fingerprint, was_first_order)
-       VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,FALSE)`,
+          stripe_payment_intent_id, order_id, card_fingerprint, was_first_order,
+          subtotal_cents, tax_cents, tax_calculation_id)
+       VALUES ($1,$2,'stripe','received',$3,$4,$5,$6,$7,FALSE,$8,$9,$10)`,
       [
         subscription.customer_id,
         amountCents,
@@ -291,6 +293,9 @@ async function recordRenewalSuccess({ subscription, customer, periodStart, amoun
         intent.id,
         order.id,
         cardFingerprint,
+        tax ? tax.subtotalCents : null,
+        tax ? tax.taxCents : null,
+        tax ? tax.calculationId : null,
       ]
     );
   }
@@ -379,6 +384,7 @@ async function runAutoBilling(options) {
   const subsRes = await db.query(
     `SELECT s.*, c.name AS customer_name, c.email AS customer_email,
             c.address AS customer_address, c.city AS customer_city,
+            c.postal_code AS customer_postal_code,
             c.stripe_customer_id
        FROM subscriptions s
        JOIN customers c ON c.id = s.customer_id
@@ -409,6 +415,7 @@ async function runAutoBilling(options) {
       email: sub.customer_email,
       address: sub.customer_address,
       city: sub.customer_city,
+      postalCode: sub.customer_postal_code,
       stripe_customer_id: sub.stripe_customer_id,
     };
     const next = await nextBillingFor(sub);
@@ -528,12 +535,18 @@ async function runAutoBilling(options) {
             chargeRow.stripe_payment_intent_id
           );
           if (intent.status === 'succeeded') {
+            const meta = intent.metadata || {};
             const order = await recordRenewalSuccess({
               subscription: sub,
               customer,
               periodStart,
-              amountCents: total.amountCents,
+              amountCents: intent.amount,
               intent,
+              tax: meta.taxCents ? {
+                subtotalCents: Number(meta.subtotalCents) || null,
+                taxCents: Number(meta.taxCents),
+                calculationId: meta.taxCalculationId || null,
+              } : null,
             });
             await db.query(
               `UPDATE billing_charges SET status = 'succeeded', order_id = $1,
@@ -580,14 +593,67 @@ async function runAutoBilling(options) {
       chargeRow = retry.rows[0];
     }
 
+    // GST via Stripe Tax (2026-12-31), calculated AFTER the claim so
+    // the no-double-charge guard still holds. FAIL CLOSED: if tax
+    // cannot be calculated (or comes back zero for BC), record a
+    // failed row, create NO food order, and do not charge without GST.
+    let tax = null;
+    try {
+      tax = await calculateTax(stripe, {
+        lineItems: [
+          { reference: 'plan', amountCents: total.planCents },
+          { reference: 'breakfast', amountCents: total.breakfastCents },
+          { reference: 'delivery', amountCents: total.deliveryCents },
+        ],
+        address: {
+          line1: customer.address || '',
+          city: customer.city || '',
+          postalCode: customer.postalCode || '',
+        },
+      });
+    } catch (err) {
+      const reason = `GST calculation failed — not charged: ${(err && err.message) || 'unknown error'}`;
+      await recordRenewalFailure({
+        subscription: sub,
+        periodStart,
+        amountCents: total.amountCents,
+        intentId: null,
+        errorMessage: reason,
+      });
+      await db.query(
+        `UPDATE billing_charges
+            SET status = 'failed', error = $1, updated_at = now()
+          WHERE id = $2`,
+        [reason, chargeRow.id]
+      );
+      detail.result = 'tax_failed';
+      detail.error = reason;
+      summary.declined += 1;
+      summary.details.push(detail);
+      continue;
+    }
+    detail.subtotalCents = tax.subtotalCents;
+    detail.taxCents = tax.taxCents;
+    detail.amountCents = tax.totalCents;
+    await db.query(
+      `UPDATE billing_charges
+          SET amount_cents = $1, subtotal_cents = $2, tax_cents = $3,
+              tax_calculation_id = $4, updated_at = now()
+        WHERE id = $5`,
+      [tax.totalCents, tax.subtotalCents, tax.taxCents, tax.calculationId, chargeRow.id]
+    );
+
     // The actual off-session charge. The idempotency key is tied to
     // subscription + period, so Stripe itself refuses a duplicate.
+    // NOTE: if a previous attempt already created a PaymentIntent for
+    // this period, Stripe returns that same intent for this key.
     let intent = null;
     let declineMessage = null;
     try {
       intent = await stripe.paymentIntents.create(
         {
-          amount: total.amountCents,
+          amount: tax.totalCents,
+          hooks: { inputs: { tax: { calculation: tax.calculationId } } },
           currency: 'cad',
           customer: customer.stripe_customer_id,
           payment_method: sub.stripe_payment_method_id,
@@ -602,6 +668,9 @@ async function runAutoBilling(options) {
             customerId: String(sub.customer_id),
             billingPeriodStart: periodStart,
             autoBilling: '1',
+            subtotalCents: String(tax.subtotalCents),
+            taxCents: String(tax.taxCents),
+            taxCalculationId: tax.calculationId,
           },
         },
         { idempotencyKey: `bowlful-auto-billing-${sub.id}-${periodStart}` }
@@ -621,8 +690,9 @@ async function runAutoBilling(options) {
         subscription: sub,
         customer,
         periodStart,
-        amountCents: total.amountCents,
+        amountCents: tax.totalCents,
         intent,
+        tax,
       });
       await db.query(
         `UPDATE billing_charges
@@ -650,7 +720,7 @@ async function runAutoBilling(options) {
       await recordRenewalFailure({
         subscription: sub,
         periodStart,
-        amountCents: total.amountCents,
+        amountCents: tax.totalCents,
         intentId: intent ? intent.id : null,
         errorMessage: reason,
       });
