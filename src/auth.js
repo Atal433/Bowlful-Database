@@ -16,7 +16,7 @@ const crypto = require('crypto');
 const config = require('./config');
 
 const SESSION_COOKIE = 'bowlful_session';
-const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 function getSecret() {
   if (config.SESSION_SECRET) return config.SESSION_SECRET;
