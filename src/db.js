@@ -106,6 +106,9 @@ CREATE TABLE IF NOT EXISTS billing_charges (
   status TEXT NOT NULL DEFAULT 'pending',
   stripe_payment_intent_id TEXT,
   order_id INTEGER REFERENCES orders(id),
+  subtotal_cents INTEGER,
+  tax_cents INTEGER,
+  tax_calculation_id TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   error TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -178,6 +181,10 @@ CREATE TABLE IF NOT EXISTS payments (
   order_id INTEGER REFERENCES orders(id),
   card_fingerprint TEXT,
   was_first_order BOOLEAN NOT NULL DEFAULT FALSE,
+  subtotal_cents INTEGER,
+  tax_cents INTEGER,
+  tax_calculation_id TEXT,
+  tax_transaction_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS promotions (
@@ -369,6 +376,26 @@ async function initSchema() {
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error('Billing migration skipped (non-fatal):', e.message);
+    }
+  }
+  // GST / Stripe Tax columns (2026-12-31). Same pattern as above; the
+  // Neon SQL file in the bowlful-gst-stripe-tax folder does the same
+  // thing by hand. Running both is safe (IF NOT EXISTS everywhere).
+  const taxMigrations = [
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS subtotal_cents INTEGER',
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS tax_cents INTEGER',
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS tax_calculation_id TEXT',
+    'ALTER TABLE payments ADD COLUMN IF NOT EXISTS tax_transaction_id TEXT',
+    'ALTER TABLE billing_charges ADD COLUMN IF NOT EXISTS subtotal_cents INTEGER',
+    'ALTER TABLE billing_charges ADD COLUMN IF NOT EXISTS tax_cents INTEGER',
+    'ALTER TABLE billing_charges ADD COLUMN IF NOT EXISTS tax_calculation_id TEXT',
+  ];
+  for (const sql of taxMigrations) {
+    try {
+      await query(sql);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('Tax migration skipped (non-fatal):', e.message);
     }
   }
 }
