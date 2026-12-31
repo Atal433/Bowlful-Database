@@ -164,8 +164,16 @@ app.get('/api/menu-photo/:id', async (req, res, next) => {
 });
 
 // Session: read the cookie once per request; handlers decide what it allows.
+// Sliding 14-day session (2026-12-31): every visit with a valid session
+// re-issues the cookie for another 14 days, so customers/staff stay signed
+// in while they keep visiting and are signed out after 14 days away.
 app.use((req, res, next) => {
   req.session = auth.readSession(req) || null;
+  if (req.session && req.session.kind && req.session.id) {
+    const { exp, ...payload } = req.session;
+    const token = auth.signToken(payload);
+    res.setHeader('Set-Cookie', auth.sessionCookieHeader(token));
+  }
   next();
 });
 
