@@ -622,7 +622,8 @@ async function loadPayments() {
     const d = await staffCall('listpayments', {}); state.payments = d.payments || [];
     const paid = state.payments.filter(p => p.status === 'paid').reduce((a, p) => a + Number(p.amountCents || 0), 0);
     const pending = state.payments.filter(p => p.status === 'pending').reduce((a, p) => a + Number(p.amountCents || 0), 0);
-    const mt = $('#moneyTotals'); if (mt) mt.innerHTML = '<div class="stat"><div class="n">' + money(paid) + '</div><div class="l">Received (paid)</div></div><div class="stat"><div class="n">' + money(pending) + '</div><div class="l">Pending</div></div><div class="stat"><div class="n">' + state.payments.length + '</div><div class="l">Payments recorded</div></div>';
+    const gst = state.payments.filter(p => p.status === 'received' && p.taxCents != null).reduce((s, p) => s + p.taxCents, 0);
+    const mt = $('#moneyTotals'); if (mt) mt.innerHTML = '<div class="stat"><div class="n">' + money(paid) + '</div><div class="l">Received (paid)</div></div><div class="stat"><div class="n">' + money(gst) + '</div><div class="l">GST collected (all time)</div></div><div class="stat"><div class="n">' + money(pending) + '</div><div class="l">Pending</div></div><div class="stat"><div class="n">' + state.payments.length + '</div><div class="l">Payments recorded</div></div>';
     const tb = $('#payRows'); if (!tb) return;
     if (!state.payments.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">No payments recorded yet.</td></tr>'; return; }
     tb.innerHTML = [...state.payments].sort((a, b) => String(b.paidDate || '').localeCompare(String(a.paidDate || ''))).map(p => '<tr><td>' + fmtDateShort(p.paidDate) + '</td><td>' + esc(p.customerName || customerName(p.customerId)) + '</td><td><strong>' + money(p.amountCents) + '</strong></td><td>' + esc(p.method) + '</td><td>' + statusBadge(p.status) + '</td></tr>').join('');
